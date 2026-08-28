@@ -46,6 +46,14 @@ class GuiSettingsTests(unittest.TestCase):
         self.assertEqual(settings.model, "iMac19,1")
         self.assertEqual(settings.policy, AcceptancePolicy.SAFE_UNUSED)
         self.assertEqual(settings.captcha_delay, 3.0)
+        self.assertEqual(settings.min_solve_time, 8.0)
+        self.assertEqual(
+            GuiSettings.parse(
+                model="iMac19,1", policy="safe-unused", max_candidates="0", checker_retries="3",
+                candidate_delay="5", retry_delay="5", captcha_delay="3", timeout="10", min_solve_time="12",
+            ).min_solve_time,
+            12.0,
+        )
 
     def test_rejects_empty_model_and_bad_ranges(self):
         common = {

@@ -8,7 +8,7 @@ from gensmbios_auto.models import (
     SmbiosRecord,
     VerificationError,
 )
-from gensmbios_auto.workflow import find_acceptable_serial
+from gensmbios_auto.workflow import UNATTENDED_COOLDOWN, find_acceptable_serial
 
 
 def record(serial):
@@ -95,6 +95,33 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.smbios.system_serial, "SERIAL2")
         self.assertEqual(result.candidate_attempts, 2)
         self.assertEqual(checker.serials, ["SERIAL1", "SERIAL1", "SERIAL2"])
+
+    def test_unattended_never_aborts_on_service_errors(self):
+        service = CheckResult(SerialStatus.SERVICE_ERROR, "captcha fetch rejected", True, 403)
+        generator = QueueGenerator(record("SERIAL1"), record("SERIAL2"))
+        checker = QueueChecker(
+            service,
+            service,
+            CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
+        )
+        sleeps = []
+        events = []
+        result = find_acceptable_serial(
+            generator=generator,
+            checker=checker,
+            model="iMac19,1",
+            checker_retries=1,
+            retry_delay=30.0,
+            candidate_delay=10.0,
+            sleep=sleeps.append,
+            on_attempt=events.append,
+            unattended=True,
+        )
+        self.assertEqual(result.smbios.system_serial, "SERIAL2")
+        # backoff, cooldown, then candidate delay
+        self.assertEqual(sleeps, [30.0, UNATTENDED_COOLDOWN, 10.0])
+        self.assertIn("무인 모드", events[-2].result.message)
+        self.assertIn("captcha fetch rejected", events[-2].result.message)
 
     def test_attended_mode_still_aborts_after_captcha_retries(self):
         captcha_fail = CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True)

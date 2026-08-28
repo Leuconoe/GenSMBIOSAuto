@@ -85,8 +85,19 @@ LM Studio / Unsloth Studio / 직접 입력), Base URL, 모델, 선택적 API 키
 켜거나 CLI에 `--unattended`를 주세요. 자동 인식이 실패하면 사람에게 묻지 않고 다음
 CAPTCHA를 요청합니다. 한 세션에서 CAPTCHA 3회(`--captcha-attempts`)를 모두 실패하면
 **같은 시리얼**을 새 세션으로 다시 검사하고(`--checker-retries`, 기본 3회, 30→60→120초
-백오프로 Apple 쿨다운 회피), 그래도 실패하면 중단(종료 코드 4)하지 않고 다음 후보로 넘어갑니다. Apple 요청
-제한(rate limit)과 서비스 오류는 이 옵션과 무관하게 같은 후보로 백오프 재시도합니다.
+백오프로 Apple 쿨다운 회피), 그래도 실패하면 중단(종료 코드 4)하지 않고 **180초 대기 후**
+다음 후보로 넘어갑니다. rate limit·서비스 오류(`CAPTCHA 요청이 거부되었습니다 (HTTP 4xx)`
+포함)도 무인 모드에서는 같은 규칙으로 처리되어 실행이 멈추지 않습니다. 알려지지 않은
+Apple 응답(UNKNOWN)만은 안전을 위해 여전히 중단합니다.
+
+로컬 LLM에 보내는 CAPTCHA는 폭 480px 이상으로 확대(LANCZOS)한 뒤 전송합니다. Apple의
+원본은 약 160×70px로, 이 크기에서는 7B급 비전 모델이 글자를 빠뜨리거나(예: `4DMXV`→`4mXv`)
+혼동(`Y`→`i`)하지만 3배 확대 후에는 정확히 읽는 것을 실제 이미지로 확인했습니다. Apple
+CAPTCHA는 대소문자를 구분하지 않습니다(소문자 답 `4amyz`가 통과함을 확인).
+
+오독을 눈으로 확인하려면 GUI의 `CAPTCHA 이미지 저장` 또는 CLI `--save-captchas [DIR]`를
+켜세요. `results/captcha/<시각>_<제출한 답>_<pass|rejected|skipped>.png`로 저장됩니다.
+진행 로그는 `로그 지우기` 버튼으로 비울 수 있습니다.
 
 진행 로그에는 CAPTCHA 수신, 인식된 답·신뢰도·소요 시간, 제출 결과(통과 / 거부 사유와
 Apple 오류 토큰), coverage 조회 결과가 단계별로 남습니다.
@@ -119,6 +130,10 @@ python -m gensmbios_auto iMacPro1,1 --macserial C:\tools\macserial.exe
 - 탈락한 후보에서 새 후보로 이동: 10초
 - 동일 후보 재검사(CAPTCHA 실패·rate limit·서비스 오류): 30초 → 60초 → 120초 (최대 180초)
 - 인식/입력 오류 또는 CAPTCHA 불일치 후 다음 CAPTCHA: 5초 → 10초 → 15초 … (시도마다 증가, 최대 60초)
+- **CAPTCHA 수신 후 답 제출까지 최소 8초** (`--min-solve-time`, GUI `제출 전`): Apple은 약 6초
+  이내의 제출을 자동화로 판정해 답이 맞아도 `CAPTCHA_IMAGE_NOT_MATCH`로 거부합니다
+  (실측: 5초 이하 0/9 통과, 7초 이상 9/12 통과 — 나머지 실패는 LLM 오독). 사람이 직접
+  입력할 때는 보통 이 시간을 자연히 넘기므로 체감 변화가 없습니다.
 
 즉 한 세션에서 CAPTCHA 3회를 모두 실패하면 30초 뒤 같은 후보를 다시 검사하고(백오프
 30→60→120초), 다음 후보로 넘어갈 때 10초를 더 기다립니다. Apple의 요청 제한은 IP 기준이므로 간격을

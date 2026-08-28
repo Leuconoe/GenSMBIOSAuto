@@ -12,6 +12,7 @@ from gensmbios_auto.checker import (
     ManualCaptchaSolver,
     OpenAICompatibleCaptchaSolver,
     extract_captcha_answer,
+    upscale_captcha,
     classify_coverage_response,
     classify_validation_payload,
 )
@@ -144,6 +145,7 @@ class CheckerContractTests(unittest.TestCase):
             posts=[validation_error("INVALID_SERIAL_NUMBER")],
         )
         checker = AppleSerialChecker(
+            min_solve_seconds=0,
             session=session,
             solver=QueueSolver(("A1B2", 0.95)),
         )
@@ -186,6 +188,7 @@ class CheckerContractTests(unittest.TestCase):
             solver=QueueSolver(("ABC", 0.9), ("BAD1", 0.9), ("GOOD", 0.9)),
             captcha_attempts=3,
             sleep=sleeps.append,
+            min_solve_seconds=0,
         )
         result = checker.check("SERIAL")
         self.assertEqual(result.status, SerialStatus.PURCHASE_DATE_UNVALIDATED)
@@ -255,6 +258,7 @@ class CheckerContractTests(unittest.TestCase):
             solver=QueueSolver(("", 0.0), ("", 0.0)),
             captcha_attempts=2,
             sleep=sleeps.append,
+            min_solve_seconds=0,
         )
         result = checker.check("SERIAL")
         self.assertEqual(result.status, SerialStatus.CAPTCHA_REJECTED)
@@ -306,6 +310,7 @@ class CheckerContractTests(unittest.TestCase):
 
     def test_solver_and_post_exceptions_are_retryable(self):
         ocr_failure = AppleSerialChecker(
+            min_solve_seconds=0,
             session=FakeSession(
                 [
                     page_response(),
@@ -318,6 +323,7 @@ class CheckerContractTests(unittest.TestCase):
         self.assertEqual(ocr_failure.status, SerialStatus.SERVICE_ERROR)
 
         post_failure = AppleSerialChecker(
+            min_solve_seconds=0,
             session=FakeSession(
                 [
                     page_response(),
@@ -379,6 +385,98 @@ def completion(text, *, status=200):
     )
 
 
+class UpscaleCaptchaTests(unittest.TestCase):
+    def _png(self, size):
+        from PIL import Image
+
+        buffer = io.BytesIO()
+        Image.new("RGB", size, "white").save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    def test_small_image_is_enlarged_to_min_width(self):
+        from PIL import Image
+
+        out = upscale_captcha(self._png((160, 70)), min_width=480)
+        with Image.open(io.BytesIO(out)) as image:
+            self.assertEqual(image.size, (480, 210))
+
+    def test_large_or_invalid_image_is_returned_unchanged(self):
+        big = self._png((640, 200))
+        self.assertIs(upscale_captcha(big, min_width=480), big)
+        self.assertEqual(upscale_captcha(b"not a png"), b"not a png")
+
+    def test_solver_sends_upscaled_image(self):
+        from PIL import Image
+
+        session = PostSession(completion("ABCD"))
+        OpenAICompatibleCaptchaSolver(session=session).solve(self._png((160, 70)))
+        url = session.calls[0][1]["json"]["messages"][0]["content"][1]["image_url"]["url"]
+        sent = base64.b64decode(url.split(",", 1)[1])
+        with Image.open(io.BytesIO(sent)) as image:
+            self.assertEqual(image.size, (480, 210))
+
+
+class MinSolveTimeTests(unittest.TestCase):
+    def test_holds_fast_answers_until_min_solve_time(self):
+        sleeps = []
+        logs = []
+        session = FakeSession(
+            gets=[page_response(), captcha_response(), FakeResponse(b"Purchase Date not Validated")],
+            posts=[FakeResponse(payload={"data": {"validated": True}})],
+        )
+        checker = AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("GOOD", 0.9)),
+            sleep=sleeps.append,
+            min_solve_seconds=8.0,
+            log=logs.append,
+        )
+        self.assertEqual(checker.check("SERIAL").status, SerialStatus.PURCHASE_DATE_UNVALIDATED)
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 7.5)
+        self.assertLessEqual(sleeps[0], 8.0)
+        self.assertTrue(any("봇 판정 회피" in line for line in logs))
+
+    def test_zero_min_solve_time_submits_immediately(self):
+        sleeps = []
+        session = FakeSession(
+            gets=[page_response(), captcha_response(), FakeResponse(b"Purchase Date not Validated")],
+            posts=[FakeResponse(payload={"data": {"validated": True}})],
+        )
+        AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("GOOD", 0.9)),
+            sleep=sleeps.append,
+            min_solve_seconds=0,
+        ).check("SERIAL")
+        self.assertEqual(sleeps, [])
+
+    def test_rejects_negative_min_solve_time(self):
+        with self.assertRaises(ValueError):
+            AppleSerialChecker(session=FakeSession([], []), solver=QueueSolver(), min_solve_seconds=-1)
+
+
+class CaptureTests(unittest.TestCase):
+    def test_saves_image_with_answer_and_verdict(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session = FakeSession(
+                gets=[page_response(), captcha_response(), FakeResponse(b"Purchase Date not Validated")],
+                posts=[FakeResponse(payload={"data": {"validated": True}})],
+            )
+            AppleSerialChecker(
+                session=session,
+                solver=QueueSolver(("GOOD", 0.9)),
+                sleep=lambda _s: None,
+                capture_dir=tmp,
+            ).check("SERIAL")
+            names = sorted(p.name for p in Path(tmp).iterdir())
+            self.assertEqual(len(names), 1)
+            self.assertTrue(names[0].endswith("_GOOD_pass.png"))
+            self.assertEqual(Path(tmp, names[0]).read_bytes(), b"png")
+
+
 class ExtractCaptchaAnswerTests(unittest.TestCase):
     def test_strips_wrapping_and_think_blocks(self):
         self.assertEqual(extract_captcha_answer(" `aB3k9Z` \n"), "aB3k9Z")
@@ -406,6 +504,7 @@ class OpenAICompatibleCaptchaSolverTests(unittest.TestCase):
         body = kwargs["json"]
         self.assertEqual(body["model"], "qwen")
         image_part = body["messages"][0]["content"][1]
+        # undecodable bytes are passed through untouched
         self.assertEqual(
             image_part["image_url"]["url"],
             "data:image/png;base64," + base64.b64encode(b"png-bytes").decode(),

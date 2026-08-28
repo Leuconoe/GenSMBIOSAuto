@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import html
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from html.parser import HTMLParser
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
@@ -96,10 +98,39 @@ class ManualCaptchaSolver:
 
 
 LOCAL_LLM_PROMPT = (
-    "This image is a text CAPTCHA. Transcribe the characters exactly as shown, "
-    "preserving letter case. Reply with only the characters, no spaces, "
-    "no punctuation, no explanation."
+    "This is a distorted text CAPTCHA containing only UPPERCASE letters A-Z and "
+    "digits 0-9 (usually 4 to 6 characters). Read every character from left to "
+    "right, including partially overlapped or rotated ones. Reply with only the "
+    "characters in uppercase, no spaces, no punctuation, no explanation."
 )
+LOCAL_LLM_MIN_WIDTH = 480
+
+
+def upscale_captcha(image: bytes, min_width: int = LOCAL_LLM_MIN_WIDTH) -> bytes:
+    """Enlarge tiny CAPTCHA bitmaps so vision models stop dropping glyphs.
+
+    Apple serves ~160x70 px images; at that size a 7B VL model misses or
+    confuses characters, while a 3x LANCZOS upscale reads cleanly. Returns the
+    original bytes when the image is already wide enough or cannot be decoded.
+    """
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover - pillow is a hard dependency
+        return image
+    try:
+        with Image.open(io.BytesIO(image)) as source:
+            width, height = source.size
+            if width <= 0 or width >= min_width:
+                return image
+            scale = -(-min_width // width)  # ceil
+            resized = source.convert("RGB").resize(
+                (width * scale, height * scale), Image.LANCZOS
+            )
+    except Exception:  # noqa: BLE001 - fall back to the raw bytes
+        return image
+    buffer = io.BytesIO()
+    resized.save(buffer, format="PNG")
+    return buffer.getvalue()
 LOCAL_LLM_API_KEY_ENV = "LOCAL_LLM_API_KEY"
 LOCAL_LLM_PRESETS: dict[str, tuple[str, str]] = {
     # key: (label, default base URL). "custom" keeps whatever the user typed.
@@ -183,7 +214,8 @@ class OpenAICompatibleCaptchaSolver:
             raise ConfigurationError("로컬 LLM 서버 주소(Base URL)를 입력하세요.")
         if not self.model:
             raise ConfigurationError("로컬 LLM 모델 이름을 입력하세요.")
-        data_url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        prepared = upscale_captcha(image)
+        data_url = "data:image/png;base64," + base64.b64encode(prepared).decode("ascii")
         payload = {
             "model": self.model,
             "temperature": 0,
@@ -428,13 +460,17 @@ class AppleSerialChecker:
         timeout: float = 10.0,
         captcha_attempts: int = 3,
         captcha_delay: float = 5.0,
+        min_solve_seconds: float = 8.0,
         min_solver_confidence: float = 0.25,
         locale: str = "en_US",
         sleep: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] | None = None,
+        capture_dir: Path | str | None = None,
     ) -> None:
         if captcha_delay < 0:
             raise ValueError("captcha_delay는 0 이상이어야 합니다.")
+        if min_solve_seconds < 0:
+            raise ValueError("min_solve_seconds는 0 이상이어야 합니다.")
         if session is None:
             try:
                 import requests
@@ -449,10 +485,24 @@ class AppleSerialChecker:
         self.timeout = timeout
         self.captcha_attempts = captcha_attempts
         self.captcha_delay = captcha_delay
+        self.min_solve_seconds = min_solve_seconds
         self.min_solver_confidence = min_solver_confidence
         self.locale = locale
         self.sleep = sleep
         self.log = log
+        self.capture_dir = Path(capture_dir) if capture_dir else None
+
+    def _capture(self, image: bytes, answer: str, verdict: str) -> None:
+        """Save the CAPTCHA with the submitted answer and verdict for review."""
+        if self.capture_dir is None:
+            return
+        try:
+            self.capture_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            safe = re.sub(r"[^A-Za-z0-9]", "", answer) or "none"
+            (self.capture_dir / f"{stamp}_{safe}_{verdict}.png").write_bytes(image)
+        except OSError as exc:
+            self._emit(f"CAPTCHA 이미지 저장 실패: {type(exc).__name__}")
 
     def _emit(self, message: str) -> None:
         if self.log is not None:
@@ -534,7 +584,7 @@ class AppleSerialChecker:
                     )
                 return None, CheckResult(
                     SerialStatus.SERVICE_ERROR,
-                    "Apple CAPTCHA 요청이 거부되었습니다.",
+                    f"Apple CAPTCHA 요청이 거부되었습니다 (HTTP {status}).",
                     True,
                     status,
                 )
@@ -610,11 +660,23 @@ class AppleSerialChecker:
                     f"CAPTCHA 답 {answer or '없음'!r} (신뢰도 {confidence:.2f}, "
                     f"{elapsed:.1f}s) · 제출 기준 미달, 새 CAPTCHA 요청"
                 )
+                self._capture(image, answer, "skipped")
                 self._wait_for_next_captcha(attempt)
                 continue
-            self._emit(
-                f"CAPTCHA 답 {answer!r} (신뢰도 {confidence:.2f}, {elapsed:.1f}s) 제출"
-            )
+            # Apple rejects answers posted within a few seconds of the CAPTCHA
+            # fetch as automated (measured: 0/9 under 5 s, 9/12 at 7 s or more),
+            # so hold the submission until a human-plausible solve time passed.
+            remaining = self.min_solve_seconds - elapsed
+            if remaining > 0:
+                self._emit(
+                    f"CAPTCHA 답 {answer!r} (신뢰도 {confidence:.2f}, {elapsed:.1f}s) · "
+                    f"봇 판정 회피를 위해 {remaining:.1f}s 대기 후 제출"
+                )
+                self.sleep(remaining)
+            else:
+                self._emit(
+                    f"CAPTCHA 답 {answer!r} (신뢰도 {confidence:.2f}, {elapsed:.1f}s) 제출"
+                )
             try:
                 response = self.session.post(
                     f"{self.base_url}/api/v1/captchaValidate?locale={self.locale}",
@@ -645,6 +707,7 @@ class AppleSerialChecker:
             result = classify_validation_payload(payload, status)
             if result is None:
                 self._emit(f"CAPTCHA 통과 (HTTP {status}) · coverage 조회")
+                self._capture(image, answer, "pass")
                 coverage = self._coverage_result(csrf_token)
                 self._emit(
                     f"coverage 결과 · {coverage.status.value} · {coverage.message}"
@@ -652,6 +715,7 @@ class AppleSerialChecker:
                 return coverage
             if result.status is SerialStatus.CAPTCHA_REJECTED:
                 self._emit(f"CAPTCHA 거부 (HTTP {status}) · {result.message}")
+                self._capture(image, answer, "rejected")
                 self._wait_for_next_captcha(attempt)
                 continue
             self._emit(f"검증 응답 · {result.status.value} · {result.message}")

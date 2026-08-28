@@ -65,6 +65,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(defaults.candidate_delay, 10.0)
         self.assertEqual(defaults.retry_delay, 30.0)
         self.assertEqual(defaults.captcha_delay, 5.0)
+        self.assertEqual(defaults.min_solve_time, 8.0)
         self.assertEqual(defaults.captcha_mode, "manual")
         custom = parser.parse_args(
             [
@@ -106,6 +107,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual(unattended.captcha_attempts, 5)
         with self.assertRaises(SystemExit):
             parser.parse_args(["iMac19,1", "--captcha-attempts", "0"])
+        self.assertIsNone(parser.parse_args(["iMac19,1"]).save_captchas)
+        self.assertEqual(parser.parse_args(["iMac19,1", "--save-captchas"]).save_captchas, "results/captcha")
+        self.assertEqual(parser.parse_args(["iMac19,1", "--save-captchas", "C:/x"]).save_captchas, "C:/x")
         with self.assertRaises(SystemExit):
             parser.parse_args(["iMac19,1", "--captcha-mode", "magic"])
 

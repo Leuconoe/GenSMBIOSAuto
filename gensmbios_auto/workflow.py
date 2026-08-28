@@ -18,6 +18,10 @@ from .models import (
 )
 
 
+UNATTENDED_COOLDOWN = 180.0
+MAX_RETRY_BACKOFF = 180.0
+
+
 class SerialGenerator(Protocol):
     def generate(self, model: str) -> SmbiosRecord: ...
 
@@ -50,10 +54,11 @@ def find_acceptable_serial(
 ) -> WorkflowResult:
     """Generate candidates until ``policy`` accepts one.
 
-    In ``unattended`` mode a candidate whose CAPTCHAs could not be solved is
-    retried with a fresh session (same serial) up to ``checker_retries`` more
-    times, and then abandoned for the next candidate instead of aborting the
-    whole run.
+    In ``unattended`` mode no retryable failure (CAPTCHA, rate limit, service
+    error) aborts the run: the same serial is retried with a fresh session up
+    to ``checker_retries`` more times, then the loop cools down for
+    ``UNATTENDED_COOLDOWN`` seconds and moves on to the next candidate. Only
+    an UNKNOWN Apple response still stops the run (fail-closed).
     """
     if max_candidates < 0:
         raise ValueError("max_candidates는 0 이상이어야 합니다.")
@@ -81,16 +86,28 @@ def find_acceptable_serial(
                 )
             if result.retryable:
                 if check_attempt > checker_retries:
-                    if (
-                        unattended
-                        and result.status is SerialStatus.CAPTCHA_REJECTED
-                    ):
+                    if unattended:
+                        if on_attempt is not None:
+                            on_attempt(
+                                AttemptEvent(
+                                    candidate_attempt,
+                                    check_attempt,
+                                    smbios,
+                                    CheckResult(
+                                        result.status,
+                                        f"무인 모드 · {UNATTENDED_COOLDOWN:.0f}초 대기 후 다음 후보로 넘어갑니다 ({result.message})",
+                                        True,
+                                        result.http_status,
+                                    ),
+                                )
+                            )
+                        sleep(UNATTENDED_COOLDOWN)
                         break
                     raise VerificationError(
                         f"같은 후보 검증을 {check_attempt}회 시도했지만 복구되지 않았습니다: "
                         f"{result.message}"
                     )
-                sleep(min(180.0, retry_delay * (2 ** (check_attempt - 1))))
+                sleep(min(MAX_RETRY_BACKOFF, retry_delay * (2 ** (check_attempt - 1))))
                 continue
             break
         if max_candidates and candidate_attempt >= max_candidates:

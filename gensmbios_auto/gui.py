@@ -87,11 +87,13 @@ class GuiSettings:
     retry_delay: float
     captcha_delay: float
     timeout: float
+    min_solve_time: float = 8.0
     captcha_mode: str = "manual"
     llm_url: str = ""
     llm_model: str = DEFAULT_LOCAL_LLM_MODEL
     llm_api_key: str = ""
     unattended: bool = False
+    save_captchas: bool = False
 
     @classmethod
     def parse(
@@ -106,10 +108,12 @@ class GuiSettings:
         captcha_delay: str,
         timeout: str,
         captcha_mode: str = "manual",
+        min_solve_time: str = "8",
         llm_url: str = "",
         llm_model: str = DEFAULT_LOCAL_LLM_MODEL,
         llm_api_key: str = "",
         unattended: bool = False,
+        save_captchas: bool = False,
     ) -> GuiSettings:
         normalized_model = model.strip()
         if not normalized_model:
@@ -135,11 +139,12 @@ class GuiSettings:
             parsed_retry = float(retry_delay)
             parsed_captcha = float(captcha_delay)
             parsed_timeout = float(timeout)
+            parsed_min_solve = float(min_solve_time)
         except ValueError as exc:
             raise ValueError("횟수와 대기 시간에는 숫자를 입력하세요.") from exc
         if parsed_max < 0 or parsed_retries < 0:
             raise ValueError("후보 상한과 재시도 횟수는 0 이상이어야 합니다.")
-        if min(parsed_candidate, parsed_retry, parsed_captcha) < 0:
+        if min(parsed_candidate, parsed_retry, parsed_captcha, parsed_min_solve) < 0:
             raise ValueError("대기 시간은 0 이상이어야 합니다.")
         if parsed_timeout <= 0:
             raise ValueError("HTTP timeout은 0보다 커야 합니다.")
@@ -152,11 +157,13 @@ class GuiSettings:
             parsed_retry,
             parsed_captcha,
             parsed_timeout,
+            parsed_min_solve,
             normalized_mode,
             normalized_url,
             normalized_llm_model or DEFAULT_LOCAL_LLM_MODEL,
             llm_api_key.strip(),
             bool(unattended) and normalized_mode != "manual",
+            bool(save_captchas),
         )
 
     def build_auto_solver(self) -> CaptchaSolver | None:
@@ -481,8 +488,10 @@ class GenSmbiosAutoApp:
         self.retry_delay_var = tk.StringVar(value="30")
         self.captcha_delay_var = tk.StringVar(value="5")
         self.timeout_var = tk.StringVar(value="10")
+        self.min_solve_var = tk.StringVar(value="8")
         self.captcha_mode_var = tk.StringVar(value=CAPTCHA_MODES["manual"])
         self.skip_on_failure_var = tk.BooleanVar(value=False)
+        self.save_captchas_var = tk.BooleanVar(value=False)
         self.llm_preset_var = tk.StringVar(value=LLM_PRESET_LABELS["ollama"])
         self.llm_url_var = tk.StringVar(value=LOCAL_LLM_PRESETS["ollama"][1])
         self.llm_model_var = tk.StringVar(value=DEFAULT_LOCAL_LLM_MODEL)
@@ -571,6 +580,10 @@ class GenSmbiosAutoApp:
         ttk.Label(log_frame, text="진행 로그", style="PanelTitle.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 7)
         )
+        self.clear_log_button = ttk.Button(
+            log_frame, text="로그 지우기", command=self._clear_log
+        )
+        self.clear_log_button.grid(row=0, column=1, sticky="e", pady=(0, 7))
         self.log_text = tk.Text(
             log_frame,
             height=4,
@@ -648,11 +661,12 @@ class GenSmbiosAutoApp:
 
         delays = ttk.LabelFrame(parent, text="대기 시간 (초)", padding=6)
         delays.grid(row=5, column=0, sticky="ew", pady=(12, 0))
-        delays.columnconfigure((0, 1, 2, 3), weight=1)
+        delays.columnconfigure((0, 1, 2, 3, 4), weight=1)
         delay_fields = (
             ("새 후보", self.candidate_delay_var),
             ("오류", self.retry_delay_var),
             ("CAPTCHA", self.captcha_delay_var),
+            ("제출 전", self.min_solve_var),
             ("HTTP", self.timeout_var),
         )
         for column, (label, variable) in enumerate(delay_fields):
@@ -694,12 +708,25 @@ class GenSmbiosAutoApp:
             solver_frame,
             text=(
                 "꺼져 있으면 자동 인식 실패 시 수동 입력으로 넘어갑니다. "
-                "켜면 CAPTCHA 3회 실패 시 같은 시리얼을 새 세션으로 다시 검사하고, "
-                "검증 재시도 횟수를 넘기면 다음 시리얼로 넘어갑니다."
+                "켜면 어떤 일시 오류에도 멈추지 않고 같은 시리얼 재검사 → 180초 대기 → "
+                "다음 시리얼 순서로 계속 진행합니다."
             ),
             style="Muted.Panel.TLabel",
             wraplength=210,
         ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.save_captchas_check = ttk.Checkbutton(
+            solver_frame,
+            text="CAPTCHA 이미지 저장 (results/captcha)",
+            variable=self.save_captchas_var,
+        )
+        self.save_captchas_check.grid(row=12, column=0, sticky="w", pady=(10, 0))
+        self._settings_widgets.append(self.save_captchas_check)
+        ttk.Label(
+            solver_frame,
+            text="파일명에 제출한 답과 판정(pass/rejected/skipped)이 붙어 오독을 확인할 수 있습니다.",
+            style="Muted.Panel.TLabel",
+            wraplength=210,
+        ).grid(row=13, column=0, sticky="w", pady=(4, 0))
 
         ttk.Label(solver_frame, text="로컬 LLM 서버", style="Panel.TLabel").grid(
             row=3, column=0, sticky="w", pady=(10, 4)
@@ -851,10 +878,12 @@ class GenSmbiosAutoApp:
             captcha_delay=self.captcha_delay_var.get(),
             timeout=self.timeout_var.get(),
             captcha_mode=self.captcha_mode_var.get(),
+            min_solve_time=self.min_solve_var.get(),
             llm_url=self.llm_url_var.get(),
             llm_model=self.llm_model_var.get(),
             llm_api_key=self.llm_api_key_var.get(),
             unattended=self.skip_on_failure_var.get(),
+            save_captchas=self.save_captchas_var.get(),
         )
 
     def _start(self) -> None:
@@ -888,8 +917,10 @@ class GenSmbiosAutoApp:
             )
             if settings.unattended:
                 self._append_log(
-                    "무인 모드 · CAPTCHA 3회 실패 시 같은 시리얼을 다시 검사합니다."
+                    "무인 모드 · 일시 오류 시 같은 시리얼 재검사 후 180초 대기, 중단하지 않습니다."
                 )
+            if settings.save_captchas:
+                self._append_log("CAPTCHA 이미지를 results/captcha/ 에 저장합니다.")
         self._set_running(True)
         self._set_status("실행 중 · 후보를 생성하고 있습니다.")
         threading.Thread(
@@ -906,8 +937,10 @@ class GenSmbiosAutoApp:
                 solver=self._bridge,
                 timeout=settings.timeout,
                 captcha_delay=settings.captcha_delay,
+                min_solve_seconds=settings.min_solve_time,
                 sleep=self._interruptible_sleep,
                 log=self._log_from_worker,
+                capture_dir=(Path.cwd() / "results" / "captcha") if settings.save_captchas else None,
             )
             result = find_acceptable_serial(
                 generator=generator,
@@ -1149,6 +1182,11 @@ class GenSmbiosAutoApp:
         self.root.clipboard_append(self._result_text)
         self.copy_button.configure(text="복사됨")
         self.root.after(2500, lambda: self.copy_button.configure(text="전체 결과 복사"))
+
+    def _clear_log(self) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.configure(state="disabled")
 
     def _append_log(self, message: str) -> None:
         self.log_text.configure(state="normal")

@@ -140,17 +140,34 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"local-llm 서버 API 키 (선택, 기본: {LOCAL_LLM_API_KEY_ENV} 환경 변수)",
     )
     parser.add_argument(
+        "--min-solve-time",
+        type=non_negative_float,
+        default=8.0,
+        help=(
+            "CAPTCHA 수신 후 답을 제출하기까지 최소 대기 초 (기본: 8). "
+            "Apple은 약 6초 이내 제출을 자동화로 보고 거부합니다."
+        ),
+    )
+    parser.add_argument(
         "--captcha-attempts",
         type=positive_int,
         default=3,
         help="한 검증 세션에서 시도할 CAPTCHA 개수 (기본: 3)",
     )
     parser.add_argument(
+        "--save-captchas",
+        nargs="?",
+        const="results/captcha",
+        default=None,
+        metavar="DIR",
+        help="CAPTCHA 이미지를 답·판정과 함께 저장 (기본 폴더: results/captcha)",
+    )
+    parser.add_argument(
         "--unattended",
         action="store_true",
         help=(
-            "무인 모드: CAPTCHA 실패 시 같은 후보를 --checker-retries회 새 세션으로 "
-            "재시도하고, 그래도 실패하면 중단하지 않고 다음 후보로 넘어감"
+            "무인 모드: 일시 오류(CAPTCHA·rate limit·서비스 오류) 시 같은 후보를 "
+            "--checker-retries회 재시도하고, 그래도 실패하면 중단 없이 180초 대기 후 다음 후보로"
         ),
     )
     parser.add_argument(
@@ -235,8 +252,10 @@ def run(
             timeout=args.timeout,
             captcha_delay=args.captcha_delay,
             captcha_attempts=args.captcha_attempts,
+            min_solve_seconds=args.min_solve_time,
             min_solver_confidence=args.solver_confidence,
             log=None if args.quiet else (lambda message: print(f"  · {message}", file=stderr)),
+            capture_dir=args.save_captchas,
         )
 
         def report(event: AttemptEvent) -> None:
