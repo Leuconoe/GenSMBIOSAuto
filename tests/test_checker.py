@@ -1,0 +1,376 @@
+import base64
+import io
+import sys
+import types
+import unittest
+import warnings
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from gensmbios_auto.checker import (
+    AppleSerialChecker,
+    EasyOcrSolver,
+    ManualCaptchaSolver,
+    classify_coverage_response,
+    classify_validation_payload,
+)
+from gensmbios_auto.models import ConfigurationError, SerialStatus
+
+
+class FakeResponse:
+    def __init__(self, content=b"", *, status=200, headers=None, payload=None):
+        self.content = content
+        self.text = content.decode("utf-8", errors="ignore")
+        self.status_code = status
+        self.headers = headers or {}
+        self._payload = payload
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+class FakeSession:
+    def __init__(self, gets, posts):
+        self.gets = list(gets)
+        self.posts = list(posts)
+        self.get_calls = []
+        self.post_calls = []
+
+    def get(self, url, **kwargs):
+        self.get_calls.append((url, kwargs))
+        value = self.gets.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def post(self, url, **kwargs):
+        self.post_calls.append((url, kwargs))
+        value = self.posts.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+class QueueSolver:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def solve(self, image):
+        return self.answers.pop(0)
+
+
+class RaisingSolver:
+    def solve(self, image):
+        raise RuntimeError("ocr crashed")
+
+
+def captcha_response(*, status=401):
+    return FakeResponse(
+        status=status,
+        payload={
+            "data": {
+                "binary": base64.b64encode(b"png").decode("ascii"),
+                "type": "image",
+                "isValidPat": False,
+            }
+        },
+    )
+
+
+def page_response(content=None, *, status=200):
+    body = content or b'<html><meta name="csrf-token" content="CSRF"></html>'
+    return FakeResponse(body, status=status)
+
+
+def validation_error(token, message="error", *, status=400):
+    return FakeResponse(
+        status=status,
+        payload={"error": {"token": token, "message": message, "type": "INLINE"}},
+    )
+
+
+class ClassifierTests(unittest.TestCase):
+    def test_known_terminal_states(self):
+        cases = {
+            b"Please enter a valid serial number.": SerialStatus.INVALID,
+            b"Sign in to update purchase date": SerialStatus.PURCHASE_DATE_UNVALIDATED,
+            b"Your coverage includes the following benefits": SerialStatus.REGISTERED,
+            b"Coverage Expired": SerialStatus.REGISTERED,
+            b"Apple coverage for your product": SerialStatus.REGISTERED,
+        }
+        for body, expected in cases.items():
+            with self.subTest(body=body):
+                result = classify_coverage_response(body)
+                self.assertEqual(result.status, expected)
+                self.assertFalse(result.retryable)
+
+    def test_transient_and_unknown_states(self):
+        self.assertEqual(
+            classify_coverage_response(b"", 429).status,
+            SerialStatus.RATE_LIMITED,
+        )
+        self.assertTrue(classify_coverage_response(b"", 503).retryable)
+        unknown = classify_coverage_response(b"new page layout")
+        self.assertEqual(unknown.status, SerialStatus.UNKNOWN)
+        self.assertFalse(unknown.retryable)
+
+    def test_current_validation_payload_states(self):
+        invalid = classify_validation_payload(
+            {"error": {"token": "INVALID_SERIAL_NUMBER"}}, 400
+        )
+        self.assertEqual(invalid.status, SerialStatus.INVALID)
+        captcha = classify_validation_payload(
+            {"error": {"token": "CAPTCHA_IMAGE_NOT_MATCH"}}, 400
+        )
+        self.assertEqual(captcha.status, SerialStatus.CAPTCHA_REJECTED)
+        self.assertTrue(captcha.retryable)
+        self.assertIsNone(classify_validation_payload({"data": {}}, 200))
+        unknown = classify_validation_payload(
+            {"error": {"token": "NEW_APPLE_ERROR"}}, 400
+        )
+        self.assertEqual(unknown.status, SerialStatus.UNKNOWN)
+
+
+class EasyOcrSolverTests(unittest.TestCase):
+    def test_lazy_reader_normalizes_highest_confidence_result(self):
+        reader = types.SimpleNamespace(
+            readtext=lambda path, **kwargs: [
+                (None, "low", 0.1),
+                (None, "a-b 12", 0.9),
+            ]
+        )
+        reader_factory = Mock(return_value=reader)
+        module = types.SimpleNamespace(Reader=reader_factory)
+        with patch.dict(sys.modules, {"easyocr": module}):
+            answer, confidence = EasyOcrSolver().solve(b"fake png")
+        self.assertEqual(answer, "ab12")
+        self.assertEqual(confidence, 0.9)
+        reader_factory.assert_called_once_with(
+            ["en"], gpu=False, verbose=False, quantize=False
+        )
+
+    def test_pin_memory_warning_is_scoped_out(self):
+        def readtext(path, **kwargs):
+            warnings.warn(
+                "'pin_memory' argument is set as true but no accelerator is found, "
+                "then device pinned memory won't be used.",
+                UserWarning,
+            )
+            return [(None, "AB12", 0.9)]
+
+        solver = EasyOcrSolver()
+        solver._reader = types.SimpleNamespace(readtext=readtext)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(solver.solve(b"fake png"), ("AB12", 0.9))
+        self.assertEqual(caught, [])
+
+    def test_missing_easyocr_has_actionable_error(self):
+        with (
+            patch.dict(sys.modules, {"easyocr": None}),
+            self.assertRaises(ConfigurationError),
+        ):
+            EasyOcrSolver().solve(b"fake png")
+
+    def test_empty_ocr_result_is_not_accepted(self):
+        solver = EasyOcrSolver()
+        solver._reader = types.SimpleNamespace(readtext=lambda path, **kwargs: [])
+        self.assertEqual(solver.solve(b"fake png"), ("", 0.0))
+
+
+class CheckerContractTests(unittest.TestCase):
+    def test_complete_request_flow_and_payload(self):
+        session = FakeSession(
+            gets=[
+                page_response(),
+                captcha_response(),
+            ],
+            posts=[validation_error("INVALID_SERIAL_NUMBER")],
+        )
+        checker = AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("A1B2", 0.95)),
+        )
+        result = checker.check("C02ABC")
+        self.assertEqual(result.status, SerialStatus.INVALID)
+        self.assertEqual(
+            session.post_calls[0][1]["json"],
+            {
+                "serialInput": "C02ABC",
+                "answer": "A1B2",
+                "captchaType": "image",
+            },
+        )
+        self.assertEqual(
+            session.post_calls[0][1]["headers"]["X-Apple-Csrf-Token"],
+            "CSRF",
+        )
+        self.assertEqual(
+            session.post_calls[0][1]["headers"]["Accept-Language"],
+            "en-US,en;q=0.9",
+        )
+
+    def test_retries_bad_ocr_and_rejected_captcha(self):
+        sleeps = []
+        session = FakeSession(
+            gets=[
+                page_response(),
+                captcha_response(),
+                captcha_response(),
+                captcha_response(),
+                FakeResponse(b"Purchase Date not Validated"),
+            ],
+            posts=[
+                validation_error("CAPTCHA_IMAGE_NOT_MATCH"),
+                FakeResponse(payload={"data": {"validated": True}}),
+            ],
+        )
+        checker = AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("ABC", 0.9), ("BAD1", 0.9), ("GOOD", 0.9)),
+            captcha_attempts=3,
+            sleep=sleeps.append,
+        )
+        result = checker.check("SERIAL")
+        self.assertEqual(result.status, SerialStatus.PURCHASE_DATE_UNVALIDATED)
+        self.assertEqual(len(session.post_calls), 2)
+        self.assertEqual(sleeps, [3.0, 3.0])
+
+    def test_missing_token_and_network_error_are_retryable(self):
+        missing = AppleSerialChecker(
+            session=FakeSession([FakeResponse(b"<html></html>")], []),
+            solver=QueueSolver(),
+        ).check("SERIAL")
+        self.assertEqual(missing.status, SerialStatus.SERVICE_ERROR)
+        self.assertTrue(missing.retryable)
+
+        network = AppleSerialChecker(
+            session=FakeSession([OSError("offline")], []),
+            solver=QueueSolver(),
+        ).check("SERIAL")
+        self.assertEqual(network.status, SerialStatus.SERVICE_ERROR)
+        self.assertTrue(network.retryable)
+
+    def test_exhausted_captcha_is_retryable(self):
+        sleeps = []
+        session = FakeSession(
+            gets=[
+                page_response(),
+                captcha_response(),
+                captcha_response(),
+            ],
+            posts=[],
+        )
+        checker = AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("", 0.0), ("", 0.0)),
+            captcha_attempts=2,
+            sleep=sleeps.append,
+        )
+        result = checker.check("SERIAL")
+        self.assertEqual(result.status, SerialStatus.CAPTCHA_REJECTED)
+        self.assertTrue(result.retryable)
+        self.assertEqual(sleeps, [3.0])
+
+    def test_rejects_negative_captcha_delay(self):
+        with self.assertRaises(ValueError):
+            AppleSerialChecker(
+                session=FakeSession([], []),
+                solver=QueueSolver(),
+                captcha_delay=-1,
+            )
+
+    def test_token_server_error_is_retryable(self):
+        checker = AppleSerialChecker(
+            session=FakeSession([FakeResponse(status=503)], []),
+            solver=QueueSolver(),
+        )
+        result = checker.check("SERIAL")
+        self.assertEqual(result.status, SerialStatus.SERVICE_ERROR)
+        self.assertTrue(result.retryable)
+
+    def test_malformed_captcha_and_fetch_http_error_fail_closed(self):
+        malformed = AppleSerialChecker(
+            session=FakeSession(
+                [
+                    page_response(),
+                    FakeResponse(payload={}),
+                ],
+                [],
+            ),
+            solver=QueueSolver(),
+        ).check("SERIAL")
+        self.assertEqual(malformed.status, SerialStatus.SERVICE_ERROR)
+
+        forbidden = AppleSerialChecker(
+            session=FakeSession(
+                [
+                    page_response(),
+                    FakeResponse(status=403, payload={"error": "forbidden"}),
+                ],
+                [],
+            ),
+            solver=QueueSolver(),
+        ).check("SERIAL")
+        self.assertEqual(forbidden.status, SerialStatus.SERVICE_ERROR)
+        self.assertTrue(forbidden.retryable)
+
+    def test_ocr_and_post_exceptions_are_retryable(self):
+        ocr_failure = AppleSerialChecker(
+            session=FakeSession(
+                [
+                    page_response(),
+                    captcha_response(),
+                ],
+                [],
+            ),
+            solver=RaisingSolver(),
+        ).check("SERIAL")
+        self.assertEqual(ocr_failure.status, SerialStatus.SERVICE_ERROR)
+
+        post_failure = AppleSerialChecker(
+            session=FakeSession(
+                [
+                    page_response(),
+                    captcha_response(),
+                ],
+                [OSError("offline")],
+            ),
+            solver=QueueSolver(("AB12", 0.9)),
+        ).check("SERIAL")
+        self.assertEqual(post_failure.status, SerialStatus.SERVICE_ERROR)
+        self.assertTrue(post_failure.retryable)
+
+
+class ManualCaptchaSolverTests(unittest.TestCase):
+    def test_reads_answer_opens_image_and_removes_temporary_file(self):
+        output = io.StringIO()
+        opened = []
+        solver = ManualCaptchaSolver(
+            input_fn=lambda: " a-b12 ",
+            output=output,
+            image_opener=opened.append,
+        )
+        self.assertEqual(solver.solve(b"png"), ("ab12", 1.0))
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].startswith("file:"))
+        path_text = output.getvalue().splitlines()[0].removeprefix("CAPTCHA 이미지: ")
+        self.assertFalse(Path(path_text).exists())
+
+    def test_requires_interactive_input(self):
+        def eof():
+            raise EOFError
+
+        solver = ManualCaptchaSolver(
+            input_fn=eof,
+            output=io.StringIO(),
+            image_opener=lambda _: None,
+        )
+        with self.assertRaises(ConfigurationError):
+            solver.solve(b"png")
+
+
+if __name__ == "__main__":
+    unittest.main()

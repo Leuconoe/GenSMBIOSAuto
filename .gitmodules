@@ -1,0 +1,6 @@
+[submodule "GenSMBIOS"]
+	path = GenSMBIOS
+	url = https://github.com/corpnewt/GenSMBIOS
+[submodule "Apple-Serial-Checker"]
+	path = Apple-Serial-Checker
+	url = https://github.com/flush286/Apple-Serial-Checker

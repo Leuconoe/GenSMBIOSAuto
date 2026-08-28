@@ -1,0 +1,893 @@
+# Hallmark · pre-emit critique: P4 H5 E4 S5 R5 V4
+# Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: Cobalt
+"""Tkinter workbench for interactive GenSMBIOS generation and verification."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import queue
+import re
+import tempfile
+import threading
+import tkinter as tk
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+from tkinter import ttk
+
+from PIL import Image, ImageTk, UnidentifiedImageError
+
+from .checker import AppleSerialChecker
+from .cli import render_human
+from .generator import MacSerialGenerator
+from .models import (
+    AcceptancePolicy,
+    ConfigurationError,
+    GenSmbiosAutoError,
+    WorkflowResult,
+)
+from .workflow import AttemptEvent, find_acceptable_serial
+
+
+COLORS = {
+    "paper": "#F7F9FC",
+    "surface": "#FBFCFE",
+    "surface_alt": "#EEF2F8",
+    "ink": "#172033",
+    "muted": "#58657A",
+    "rule": "#CBD4E1",
+    "accent": "#245DDB",
+    "accent_dark": "#1748B4",
+    "accent_ink": "#F7FAFF",
+    "error": "#B42318",
+    "success": "#18794E",
+    "log": "#182132",
+    "log_ink": "#DCE5F2",
+}
+FONTS = {
+    "display": "Bahnschrift",
+    "body": "Segoe UI",
+    "mono": "Cascadia Mono",
+}
+CAPTCHA_MAX_SOURCE_SIZE = (4096, 4096)
+CAPTCHA_DISPLAY_SIZE = (560, 300)
+CAPTCHA_MIN_DISPLAY_WIDTH = 280
+CAPTCHA_SURFACE_MIN_HEIGHT = 470
+
+
+class GuiCancelled(ConfigurationError):
+    """Raised inside the worker when the user stops a GUI run."""
+
+
+@dataclass(frozen=True)
+class GuiSettings:
+    model: str
+    policy: AcceptancePolicy
+    max_candidates: int
+    checker_retries: int
+    candidate_delay: float
+    retry_delay: float
+    captcha_delay: float
+    timeout: float
+
+    @classmethod
+    def parse(
+        cls,
+        *,
+        model: str,
+        policy: str,
+        max_candidates: str,
+        checker_retries: str,
+        candidate_delay: str,
+        retry_delay: str,
+        captcha_delay: str,
+        timeout: str,
+    ) -> GuiSettings:
+        normalized_model = model.strip()
+        if not normalized_model:
+            raise ValueError("SMBIOS 모델을 입력하세요.")
+        try:
+            parsed_max = int(max_candidates)
+            parsed_retries = int(checker_retries)
+            parsed_candidate = float(candidate_delay)
+            parsed_retry = float(retry_delay)
+            parsed_captcha = float(captcha_delay)
+            parsed_timeout = float(timeout)
+        except ValueError as exc:
+            raise ValueError("횟수와 대기 시간에는 숫자를 입력하세요.") from exc
+        if parsed_max < 0 or parsed_retries < 0:
+            raise ValueError("후보 상한과 재시도 횟수는 0 이상이어야 합니다.")
+        if min(parsed_candidate, parsed_retry, parsed_captcha) < 0:
+            raise ValueError("대기 시간은 0 이상이어야 합니다.")
+        if parsed_timeout <= 0:
+            raise ValueError("HTTP timeout은 0보다 커야 합니다.")
+        return cls(
+            normalized_model,
+            AcceptancePolicy(policy),
+            parsed_max,
+            parsed_retries,
+            parsed_candidate,
+            parsed_retry,
+            parsed_captcha,
+            parsed_timeout,
+        )
+
+
+@dataclass
+class _PendingCaptcha:
+    event: threading.Event
+    answer: str | None = None
+    error: str | None = None
+    cancelled: bool = False
+
+
+class CaptchaBridge:
+    """Hand a CAPTCHA from a worker to the GUI and wait for one answer."""
+
+    def __init__(
+        self,
+        present: Callable[[bytes, Callable[[str], None]], None],
+    ) -> None:
+        self.present = present
+        self._lock = threading.Lock()
+        self._pending: _PendingCaptcha | None = None
+
+    def solve(self, image: bytes) -> tuple[str, float]:
+        pending = _PendingCaptcha(threading.Event())
+        with self._lock:
+            if self._pending is not None:
+                raise RuntimeError("이미 처리 중인 CAPTCHA가 있습니다.")
+            self._pending = pending
+
+        def submit(answer: str) -> None:
+            with self._lock:
+                if self._pending is not pending or pending.cancelled:
+                    return
+                pending.answer = answer
+                pending.event.set()
+
+        try:
+            self.present(image, submit)
+            pending.event.wait()
+            if pending.cancelled:
+                raise GuiCancelled("사용자가 작업을 중단했습니다.")
+            if pending.error is not None:
+                raise ConfigurationError(pending.error)
+            answer = normalize_captcha_answer(pending.answer or "")
+            return answer, 1.0 if answer else 0.0
+        finally:
+            with self._lock:
+                if self._pending is pending:
+                    self._pending = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._pending is not None:
+                self._pending.cancelled = True
+                self._pending.event.set()
+
+    def fail(self, message: str) -> None:
+        with self._lock:
+            if self._pending is not None:
+                self._pending.error = message
+                self._pending.event.set()
+
+
+def format_gui_result(result: WorkflowResult) -> str:
+    return render_human(result)
+
+
+def format_gui_attempt(event: AttemptEvent, *, duplicate: bool = False) -> str:
+    duplicate_label = " · 중복 후보" if duplicate else ""
+    return (
+        f"[후보 {event.candidate_attempt}/검증 {event.check_attempt}] "
+        f"{event.smbios.system_serial} · "
+        f"{event.result.status.value} · {event.result.message}"
+        f"{duplicate_label}"
+    )
+
+
+def normalize_captcha_answer(value: str) -> str:
+    """Keep ASCII letters/digits only and normalize letters to uppercase."""
+
+    return re.sub(r"[^A-Za-z0-9]", "", value).upper()
+
+
+def prepare_captcha_image(image: bytes) -> Image.Image:
+    """Decode external CAPTCHA bytes and return a bounded Tk-ready image."""
+
+    if not image:
+        raise ValueError("CAPTCHA 이미지 데이터가 비어 있습니다.")
+    try:
+        with Image.open(BytesIO(image)) as source:
+            width, height = source.size
+            if width <= 0 or height <= 0:
+                raise ValueError("CAPTCHA 이미지 크기가 올바르지 않습니다.")
+            if (
+                width > CAPTCHA_MAX_SOURCE_SIZE[0]
+                or height > CAPTCHA_MAX_SOURCE_SIZE[1]
+            ):
+                raise ValueError(
+                    "CAPTCHA 이미지가 허용 크기(4096×4096)를 초과합니다."
+                )
+            prepared = source.convert("RGBA")
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+        raise ValueError(
+            "지원하지 않거나 손상된 CAPTCHA 이미지입니다."
+        ) from exc
+
+    if prepared.width < CAPTCHA_MIN_DISPLAY_WIDTH:
+        factor = min(
+            3,
+            max(
+                1,
+                (CAPTCHA_MIN_DISPLAY_WIDTH + prepared.width - 1)
+                // prepared.width,
+            ),
+        )
+        prepared = prepared.resize(
+            (prepared.width * factor, prepared.height * factor),
+            Image.Resampling.LANCZOS,
+        )
+    prepared.thumbnail(CAPTCHA_DISPLAY_SIZE, Image.Resampling.LANCZOS)
+    return prepared
+
+
+def save_gui_result(
+    result: WorkflowResult,
+    *,
+    output_dir: Path | None = None,
+    created_at: datetime | None = None,
+) -> Path:
+    """Atomically persist one successful GUI result and return its path."""
+
+    destination = output_dir or Path.cwd() / "results"
+    destination.mkdir(parents=True, exist_ok=True)
+    timestamp = (created_at or datetime.now()).strftime("%Y%m%d-%H%M%S-%f")
+    model = re.sub(r"[^A-Za-z0-9._-]+", "-", result.smbios.product_name).strip("-")
+    stem = f"{model or 'SMBIOS'}-{timestamp}"
+    target = destination / f"{stem}.txt"
+    sequence = 2
+    while target.exists():
+        target = destination / f"{stem}-{sequence}.txt"
+        sequence += 1
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{stem}-", suffix=".tmp", dir=destination
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(f"{format_gui_result(result)}\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, target)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise
+    return target.resolve()
+
+
+class GenSmbiosAutoApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("GenSMBIOS Auto")
+        self.root.geometry("1040x920")
+        self.root.minsize(860, 820)
+        self.root.configure(background=COLORS["paper"])
+
+        self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._closed = False
+        self._stop_event = threading.Event()
+        self._bridge: CaptchaBridge | None = None
+        self._captcha_submit: Callable[[str], None] | None = None
+        self._captcha_photo: ImageTk.PhotoImage | None = None
+        self._normalizing_captcha = False
+        self._seen_serials: set[str] = set()
+        self._result_text = ""
+        self._settings_widgets: list[tk.Widget] = []
+
+        self._configure_style()
+        self._build_variables()
+        self._build_layout()
+        self._set_running(False)
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.after(40, self._drain_ui_queue)
+
+    def _configure_style(self) -> None:
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        self.root.option_add("*Font", (FONTS["body"], 10))
+        style.configure("TFrame", background=COLORS["paper"])
+        style.configure("Surface.TFrame", background=COLORS["surface"])
+        style.configure(
+            "Title.TLabel",
+            background=COLORS["paper"],
+            foreground=COLORS["ink"],
+            font=(FONTS["display"], 22, "bold"),
+        )
+        style.configure(
+            "Subtitle.TLabel",
+            background=COLORS["paper"],
+            foreground=COLORS["muted"],
+        )
+        style.configure(
+            "PanelTitle.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["ink"],
+            font=(FONTS["display"], 12, "bold"),
+        )
+        style.configure(
+            "Panel.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["ink"],
+        )
+        style.configure(
+            "Muted.Panel.TLabel",
+            background=COLORS["surface"],
+            foreground=COLORS["muted"],
+        )
+        style.configure(
+            "Status.TLabel",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["ink"],
+            padding=(10, 6),
+            font=(FONTS["mono"], 9),
+        )
+        style.configure(
+            "Accent.TButton",
+            background=COLORS["accent"],
+            foreground=COLORS["accent_ink"],
+            bordercolor=COLORS["accent"],
+            padding=(14, 10),
+            font=(FONTS["body"], 10, "bold"),
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", COLORS["accent_dark"]), ("disabled", COLORS["rule"])],
+            foreground=[("disabled", COLORS["muted"])],
+        )
+        style.configure("TButton", padding=(12, 9))
+        style.configure("TEntry", padding=(8, 7), fieldbackground=COLORS["surface"])
+        style.configure("TCombobox", padding=(8, 7), fieldbackground=COLORS["surface"])
+        style.configure(
+            "TLabelframe",
+            background=COLORS["surface"],
+            bordercolor=COLORS["rule"],
+            relief="solid",
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background=COLORS["surface"],
+            foreground=COLORS["ink"],
+            font=(FONTS["body"], 10, "bold"),
+        )
+
+    def _build_variables(self) -> None:
+        self.model_var = tk.StringVar(value="iMac19,1")
+        self.policy_var = tk.StringVar(value=AcceptancePolicy.SAFE_UNUSED.value)
+        self.max_candidates_var = tk.StringVar(value="0")
+        self.checker_retries_var = tk.StringVar(value="3")
+        self.candidate_delay_var = tk.StringVar(value="5")
+        self.retry_delay_var = tk.StringVar(value="5")
+        self.captcha_delay_var = tk.StringVar(value="3")
+        self.timeout_var = tk.StringVar(value="10")
+        self.captcha_answer_var = tk.StringVar()
+        self.captcha_answer_var.trace_add("write", self._normalize_captcha_entry)
+        self.status_var = tk.StringVar(value="대기 중 · safe-unused는 구매일 미확정만 수락")
+        self.captcha_helper_var = tk.StringVar(
+            value="검사를 시작하면 CAPTCHA가 이 영역에 표시됩니다."
+        )
+
+    def _build_layout(self) -> None:
+        self.root.columnconfigure(0, weight=1)
+        self.root.rowconfigure(1, weight=1)
+
+        header = ttk.Frame(self.root, padding=(28, 22, 28, 14))
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="GenSMBIOS Auto", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(
+            header,
+            text="생성, 사람 확인, 결과 복사를 한 작업대에서 처리합니다.",
+            style="Subtitle.TLabel",
+        ).grid(row=1, column=0, sticky="w", pady=(5, 0))
+        header_tools = ttk.Frame(header)
+        header_tools.grid(row=0, column=1, rowspan=2, sticky="e")
+        ttk.Label(
+            header_tools, textvariable=self.status_var, style="Status.TLabel"
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.start_button = ttk.Button(
+            header_tools,
+            text="검사 시작",
+            style="Accent.TButton",
+            command=self._start,
+        )
+        self.start_button.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+        self.stop_button = ttk.Button(header_tools, text="중단", command=self._stop)
+        self.stop_button.grid(row=1, column=1, sticky="ew", padx=(4, 0))
+
+        body = ttk.Frame(self.root, padding=(28, 0, 28, 6))
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        settings = ttk.LabelFrame(body, text="실행 설정", padding=12)
+        settings.grid(row=0, column=0, sticky="nsw", padx=(0, 16))
+        settings.columnconfigure(0, weight=1)
+        self._build_settings(settings)
+
+        workbench = ttk.Frame(body, style="Surface.TFrame", padding=18)
+        workbench.grid(row=0, column=1, sticky="nsew")
+        workbench.columnconfigure(0, weight=1)
+        workbench.rowconfigure(1, weight=4, minsize=CAPTCHA_SURFACE_MIN_HEIGHT)
+        workbench.rowconfigure(3, weight=2)
+        self._build_workbench(workbench)
+
+        log_frame = ttk.Frame(self.root, style="Surface.TFrame", padding=(28, 12, 28, 20))
+        log_frame.grid(row=2, column=0, sticky="ew")
+        log_frame.columnconfigure(0, weight=1)
+        ttk.Label(log_frame, text="진행 로그", style="PanelTitle.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 7)
+        )
+        self.log_text = tk.Text(
+            log_frame,
+            height=4,
+            background=COLORS["log"],
+            foreground=COLORS["log_ink"],
+            insertbackground=COLORS["log_ink"],
+            relief="flat",
+            padx=12,
+            pady=10,
+            font=(FONTS["mono"], 9),
+            state="disabled",
+            wrap="word",
+        )
+        self.log_text.grid(row=1, column=0, sticky="ew")
+
+    def _build_settings(self, parent: ttk.Frame) -> None:
+        ttk.Label(parent, text="SMBIOS 모델", style="Panel.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 5)
+        )
+        model_entry = ttk.Entry(parent, textvariable=self.model_var, width=27)
+        model_entry.grid(row=1, column=0, sticky="ew")
+        self._settings_widgets.append(model_entry)
+
+        ttk.Label(parent, text="수락 정책", style="Panel.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(10, 5)
+        )
+        policy_combo = ttk.Combobox(
+            parent,
+            textvariable=self.policy_var,
+            values=tuple(policy.value for policy in AcceptancePolicy),
+            state="readonly",
+            width=25,
+        )
+        policy_combo.grid(row=3, column=0, sticky="ew")
+        self._settings_widgets.append(policy_combo)
+
+        limits = ttk.Frame(parent, style="Surface.TFrame")
+        limits.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        limits.columnconfigure((0, 1), weight=1)
+        for column, (label, variable) in enumerate(
+            (
+                ("후보 상한", self.max_candidates_var),
+                ("검증 재시도", self.checker_retries_var),
+            )
+        ):
+            ttk.Label(limits, text=label, style="Panel.TLabel").grid(
+                row=0, column=column, sticky="w", padx=(0, 8), pady=(0, 4)
+            )
+            entry = ttk.Entry(limits, textvariable=variable, width=9)
+            entry.grid(row=1, column=column, sticky="ew", padx=(0, 8))
+            self._settings_widgets.append(entry)
+        ttk.Label(
+            limits,
+            text="후보 상한 0은 무제한입니다.",
+            style="Muted.Panel.TLabel",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+
+        delays = ttk.LabelFrame(parent, text="대기 시간 (초)", padding=6)
+        delays.grid(row=5, column=0, sticky="ew", pady=(12, 0))
+        delays.columnconfigure((0, 1, 2, 3), weight=1)
+        delay_fields = (
+            ("새 후보", self.candidate_delay_var),
+            ("오류", self.retry_delay_var),
+            ("CAPTCHA", self.captcha_delay_var),
+            ("HTTP", self.timeout_var),
+        )
+        for column, (label, variable) in enumerate(delay_fields):
+            ttk.Label(delays, text=label, style="Panel.TLabel").grid(
+                row=0, column=column, sticky="w", padx=(0, 5), pady=(0, 4)
+            )
+            entry = ttk.Entry(delays, textvariable=variable, width=5)
+            entry.grid(
+                row=1,
+                column=column,
+                sticky="ew",
+                padx=(0, 5),
+            )
+            self._settings_widgets.append(entry)
+
+    def _build_workbench(self, parent: ttk.Frame) -> None:
+        ttk.Label(parent, text="CAPTCHA 작업대", style="PanelTitle.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        captcha_surface = tk.Frame(
+            parent,
+            background=COLORS["surface_alt"],
+            highlightbackground=COLORS["rule"],
+            highlightthickness=1,
+        )
+        captcha_surface.grid(row=1, column=0, sticky="nsew", pady=(9, 16))
+        captcha_surface.columnconfigure(0, weight=1)
+        captcha_surface.rowconfigure(0, weight=1)
+        self.captcha_image = tk.Label(
+            captcha_surface,
+            text="CAPTCHA 대기 중",
+            background=COLORS["surface_alt"],
+            foreground=COLORS["muted"],
+            font=(FONTS["display"], 13, "bold"),
+        )
+        self.captcha_image.grid(row=0, column=0, sticky="nsew", padx=18, pady=18)
+        answer_row = ttk.Frame(captcha_surface, style="Surface.TFrame", padding=12)
+        answer_row.grid(row=1, column=0, sticky="ew")
+        answer_row.columnconfigure(0, weight=1)
+        self.captcha_entry = ttk.Entry(
+            answer_row,
+            textvariable=self.captcha_answer_var,
+            font=(FONTS["mono"], 14),
+        )
+        self.captcha_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.captcha_entry.bind("<Return>", lambda _event: self._submit_captcha())
+        self.captcha_button = ttk.Button(
+            answer_row,
+            text="답 제출",
+            style="Accent.TButton",
+            command=self._submit_captcha,
+        )
+        self.captcha_button.grid(row=0, column=1)
+        ttk.Label(
+            answer_row,
+            textvariable=self.captcha_helper_var,
+            style="Muted.Panel.TLabel",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(7, 0))
+
+        result_head = ttk.Frame(parent, style="Surface.TFrame")
+        result_head.grid(row=2, column=0, sticky="ew")
+        result_head.columnconfigure(0, weight=1)
+        ttk.Label(result_head, text="선택된 SMBIOS", style="PanelTitle.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.copy_button = ttk.Button(
+            result_head, text="전체 결과 복사", command=self._copy_result
+        )
+        self.copy_button.grid(row=0, column=1, sticky="e")
+        self.result_text = tk.Text(
+            parent,
+            height=10,
+            background=COLORS["surface"],
+            foreground=COLORS["ink"],
+            relief="flat",
+            highlightbackground=COLORS["rule"],
+            highlightthickness=1,
+            padx=12,
+            pady=10,
+            font=(FONTS["mono"], 10),
+            state="disabled",
+            wrap="none",
+        )
+        self.result_text.grid(row=3, column=0, sticky="nsew", pady=(9, 0))
+
+    def _read_settings(self) -> GuiSettings:
+        return GuiSettings.parse(
+            model=self.model_var.get(),
+            policy=self.policy_var.get(),
+            max_candidates=self.max_candidates_var.get(),
+            checker_retries=self.checker_retries_var.get(),
+            candidate_delay=self.candidate_delay_var.get(),
+            retry_delay=self.retry_delay_var.get(),
+            captcha_delay=self.captcha_delay_var.get(),
+            timeout=self.timeout_var.get(),
+        )
+
+    def _start(self) -> None:
+        try:
+            settings = self._read_settings()
+        except (ValueError, KeyError) as exc:
+            self._set_status(f"입력 오류 · {exc}", error=True)
+            return
+        self._stop_event = threading.Event()
+        self._bridge = CaptchaBridge(self._present_captcha)
+        self._seen_serials.clear()
+        self._clear_result()
+        self._clear_captcha()
+        self._append_log(
+            f"{settings.model} · {settings.policy.value} 정책으로 검사를 시작합니다."
+        )
+        self._set_running(True)
+        self._set_status("실행 중 · 후보를 생성하고 있습니다.")
+        threading.Thread(
+            target=self._run_workflow,
+            args=(settings,),
+            name="gensmbios-auto-worker",
+            daemon=True,
+        ).start()
+
+    def _run_workflow(self, settings: GuiSettings) -> None:
+        try:
+            generator = MacSerialGenerator()
+            checker = AppleSerialChecker(
+                solver=self._bridge,
+                timeout=settings.timeout,
+                captcha_delay=settings.captcha_delay,
+                sleep=self._interruptible_sleep,
+            )
+            result = find_acceptable_serial(
+                generator=generator,
+                checker=checker,
+                model=settings.model,
+                policy=settings.policy,
+                max_candidates=settings.max_candidates,
+                checker_retries=settings.checker_retries,
+                candidate_delay=settings.candidate_delay,
+                retry_delay=settings.retry_delay,
+                sleep=self._interruptible_sleep,
+                on_attempt=self._on_attempt,
+            )
+        except GuiCancelled:
+            self._post_ui(self._finish_cancelled)
+        except (GenSmbiosAutoError, ValueError) as exc:
+            self._post_ui(lambda exc=exc: self._finish_error(str(exc)))
+        except Exception as exc:  # noqa: BLE001 - GUI worker boundary
+            message = f"예상하지 못한 오류: {type(exc).__name__}: {exc}"
+            self._post_ui(lambda message=message: self._finish_error(message))
+        else:
+            try:
+                saved_path = save_gui_result(result)
+            except OSError as exc:
+                save_error = f"{type(exc).__name__}: {exc}"
+                self._post_ui(
+                    lambda result=result, save_error=save_error: self._finish_success(
+                        result, save_error=save_error
+                    )
+                )
+            else:
+                self._post_ui(
+                    lambda result=result, saved_path=saved_path: self._finish_success(
+                        result, saved_path=saved_path
+                    )
+                )
+
+    def _interruptible_sleep(self, seconds: float) -> None:
+        if self._stop_event.wait(seconds):
+            raise GuiCancelled("사용자가 작업을 중단했습니다.")
+
+    def _on_attempt(self, event: AttemptEvent) -> None:
+        if self._stop_event.is_set():
+            raise GuiCancelled("사용자가 작업을 중단했습니다.")
+        serial = event.smbios.system_serial
+        duplicate = serial in self._seen_serials
+        self._seen_serials.add(serial)
+        message = format_gui_attempt(event, duplicate=duplicate)
+        self._post_ui(lambda message=message: self._append_log(message))
+
+    def _present_captcha(
+        self, image: bytes, submit: Callable[[str], None]
+    ) -> None:
+        self._post_ui(lambda: self._show_captcha(image, submit))
+
+    def _show_captcha(self, image: bytes, submit: Callable[[str], None]) -> None:
+        try:
+            prepared = prepare_captcha_image(image)
+            photo = ImageTk.PhotoImage(prepared, master=self.root)
+        except (ValueError, tk.TclError) as exc:
+            if self._bridge is not None:
+                self._bridge.fail(f"CAPTCHA 이미지를 표시하지 못했습니다: {exc}")
+            return
+        self._captcha_photo = photo
+        self._captcha_submit = submit
+        self.captcha_image.configure(image=photo, text="")
+        self.captcha_entry.configure(state="normal")
+        self.captcha_button.configure(state="normal")
+        self.captcha_answer_var.set("")
+        self.captcha_helper_var.set(
+            "영문·숫자만 입력됩니다. 영문은 자동으로 대문자로 바뀝니다."
+        )
+        self._set_status("사람 확인 필요 · CAPTCHA 답을 입력하세요.")
+        self.root.lift()
+        self.captcha_entry.focus_set()
+
+    def _submit_captcha(self) -> None:
+        if self._captcha_submit is None:
+            return
+        answer = normalize_captcha_answer(self.captcha_answer_var.get())
+        if not 4 <= len(answer) <= 12:
+            self.captcha_helper_var.set(
+                "입력 오류 · CAPTCHA는 영문·숫자 4–12자로 입력하세요."
+            )
+            self.captcha_entry.focus_set()
+            return
+        submit, self._captcha_submit = self._captcha_submit, None
+        self.captcha_entry.configure(state="disabled")
+        self.captcha_button.configure(state="disabled")
+        self.captcha_helper_var.set("답을 확인하고 있습니다.")
+        self._set_status("실행 중 · Apple 응답을 확인하고 있습니다.")
+        submit(answer)
+
+    def _normalize_captcha_entry(self, *_trace_args: str) -> None:
+        if self._normalizing_captcha:
+            return
+        current = self.captcha_answer_var.get()
+        normalized = normalize_captcha_answer(current)
+        if current == normalized:
+            return
+        self._normalizing_captcha = True
+        try:
+            self.captcha_answer_var.set(normalized)
+        finally:
+            self._normalizing_captcha = False
+
+    def _stop(self) -> None:
+        self._stop_event.set()
+        if self._bridge is not None:
+            self._bridge.cancel()
+        self.stop_button.configure(state="disabled")
+        self.captcha_entry.configure(state="disabled")
+        self.captcha_button.configure(state="disabled")
+        self._set_status("중단 중 · 현재 요청이 끝나기를 기다립니다.")
+
+    def _finish_success(
+        self,
+        result: WorkflowResult,
+        *,
+        saved_path: Path | None = None,
+        save_error: str | None = None,
+    ) -> None:
+        self._result_text = format_gui_result(result)
+        self.result_text.configure(state="normal")
+        self.result_text.delete("1.0", tk.END)
+        self.result_text.insert("1.0", self._result_text)
+        self.result_text.configure(state="disabled")
+        self._append_log("정책을 만족하는 SMBIOS를 찾았습니다.")
+        if saved_path is not None:
+            self._append_log(f"결과를 자동 저장했습니다: {saved_path}")
+            self._set_status(f"완료 · 자동 저장됨: {saved_path}", success=True)
+        else:
+            detail = save_error or "알 수 없는 저장 오류"
+            self._append_log(f"자동 저장 실패 · {detail}")
+            self._set_status(
+                "완료(저장 실패) · 결과를 복사한 뒤 저장 권한을 확인하세요.",
+                error=True,
+            )
+        self._clear_captcha()
+        self._set_running(False, has_result=True)
+
+    def _finish_error(self, message: str) -> None:
+        self._append_log(f"오류 · {message}")
+        self._set_status(f"오류 · {message}", error=True)
+        self._clear_captcha()
+        self._set_running(False)
+
+    def _finish_cancelled(self) -> None:
+        self._append_log("사용자가 작업을 중단했습니다.")
+        self._set_status("중단됨 · 설정을 바꾸고 다시 시작할 수 있습니다.")
+        self._clear_captcha()
+        self._set_running(False)
+
+    def _set_running(self, running: bool, *, has_result: bool = False) -> None:
+        for widget in self._settings_widgets:
+            if isinstance(widget, ttk.Combobox):
+                widget.configure(state="disabled" if running else "readonly")
+            else:
+                widget.configure(state="disabled" if running else "normal")
+        self.start_button.configure(state="disabled" if running else "normal")
+        self.stop_button.configure(state="normal" if running else "disabled")
+        if not running:
+            self.captcha_entry.configure(state="disabled")
+            self.captcha_button.configure(state="disabled")
+        self.copy_button.configure(state="normal" if has_result else "disabled")
+
+    def _set_status(
+        self, message: str, *, error: bool = False, success: bool = False
+    ) -> None:
+        self.status_var.set(message)
+        color = COLORS["error"] if error else COLORS["success"] if success else COLORS["ink"]
+        ttk.Style(self.root).configure("Status.TLabel", foreground=color)
+
+    def _clear_captcha(self) -> None:
+        self._captcha_submit = None
+        self._captcha_photo = None
+        if hasattr(self, "captcha_image"):
+            self.captcha_image.configure(image="", text="CAPTCHA 대기 중")
+            self.captcha_entry.configure(state="disabled")
+            self.captcha_answer_var.set("")
+            self.captcha_button.configure(state="disabled")
+            self.captcha_helper_var.set(
+                "검사를 시작하면 CAPTCHA가 이 영역에 표시됩니다."
+            )
+
+    def _clear_result(self) -> None:
+        self._result_text = ""
+        self.result_text.configure(state="normal")
+        self.result_text.delete("1.0", tk.END)
+        self.result_text.configure(state="disabled")
+        self.copy_button.configure(state="disabled")
+
+    def _copy_result(self) -> None:
+        if not self._result_text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self._result_text)
+        self.copy_button.configure(text="복사됨")
+        self.root.after(2500, lambda: self.copy_button.configure(text="전체 결과 복사"))
+
+    def _append_log(self, message: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert(tk.END, f"{message}\n")
+        self.log_text.see(tk.END)
+        self.log_text.configure(state="disabled")
+
+    def _post_ui(self, callback: Callable[[], None]) -> None:
+        if not self._closed:
+            self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        if self._closed:
+            return
+        try:
+            while True:
+                self._ui_queue.get_nowait()()
+        except queue.Empty:
+            pass
+        self.root.after(40, self._drain_ui_queue)
+
+    def _close(self) -> None:
+        self._closed = True
+        self._stop_event.set()
+        if self._bridge is not None:
+            self._bridge.cancel()
+        self.root.destroy()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gensmbios-auto-gui")
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="창을 구성한 뒤 바로 종료하는 설치 확인 모드",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    root = tk.Tk()
+    if args.smoke:
+        root.withdraw()
+    app = GenSmbiosAutoApp(root)
+    if args.smoke:
+        sample = BytesIO()
+        Image.new("RGB", (560, 300), "white").save(sample, format="JPEG")
+        app._show_captcha(sample.getvalue(), lambda answer: None)
+        app.captcha_answer_var.set("a-1한")
+        root.update_idletasks()
+        if app._captcha_photo is None or (
+            app.captcha_image.winfo_reqheight() < app._captcha_photo.height()
+        ):
+            raise RuntimeError("CAPTCHA viewport smoke failed")
+        if app.captcha_answer_var.get() != "A1":
+            raise RuntimeError("CAPTCHA input normalization smoke failed")
+        print("gensmbios-auto-gui smoke ok")
+        root.destroy()
+        return
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

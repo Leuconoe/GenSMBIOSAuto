@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gensmbios-auto"
+version = "0.1.0"
+description = "Generate GenSMBIOS candidates until an Apple status policy is satisfied"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["requests>=2.31,<3", "pillow>=10,<13"]
+
+[project.optional-dependencies]
+ocr = ["easyocr>=1.7,<2"]
+
+[project.scripts]
+gensmbios-auto = "gensmbios_auto.cli:main"
+
+[project.gui-scripts]
+gensmbios-auto-gui = "gensmbios_auto.gui:main"
+
+[tool.setuptools.packages.find]
+include = ["gensmbios_auto*"]

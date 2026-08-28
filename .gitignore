@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.coverage
+.venv/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+.bkit/audit/
+.bkit/runtime/
+results/

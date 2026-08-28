@@ -1,0 +1,260 @@
+{
+  "version": "3.0",
+  "lastUpdated": "2026-08-28T13:38:27Z",
+  "primaryFeature": "captcha-workbench-usability",
+  "activeFeatures": [],
+  "features": {
+    "captcha-workbench-usability": {
+      "phase": "completed",
+      "matchRate": 99.3,
+      "iterationCount": 0,
+      "qaStatus": "passed",
+      "documents": {
+        "plan": "docs/01-plan/features/captcha-workbench-usability.plan.md",
+        "analysis": "docs/03-analysis/captcha-workbench-usability.analysis.md",
+        "qa": "docs/05-qa/captcha-workbench-usability.qa-report.md",
+        "report": "docs/04-report/features/captcha-workbench-usability.report.md"
+      },
+      "successCriteria": [
+        "provide a 300 pixel CAPTCHA image viewport without aspect-ratio distortion",
+        "reserve enough workbench height for the image and answer controls",
+        "accept only ASCII letters and numbers in CAPTCHA input",
+        "convert CAPTCHA input to uppercase immediately",
+        "show full serials and identify duplicate candidates in GUI logs",
+        "preserve automatic result saving and pass GUI/full regression tests"
+      ],
+      "phaseTimestamps": {
+        "planStartedAt": "2026-08-28T13:32:27Z",
+        "planCompletedAt": "2026-08-28T13:32:27Z",
+        "doStartedAt": "2026-08-28T13:32:27Z",
+        "doCompletedAt": "2026-08-28T13:38:27Z",
+        "checkStartedAt": "2026-08-28T13:38:27Z",
+        "checkCompletedAt": "2026-08-28T13:38:27Z",
+        "qaStartedAt": "2026-08-28T13:38:27Z",
+        "qaCompletedAt": "2026-08-28T13:38:27Z",
+        "reportCompletedAt": "2026-08-28T13:38:27Z",
+        "completedAt": "2026-08-28T13:38:27Z"
+      },
+      "stateMachine": {"currentState": "completed"}
+    },
+    "gui-result-reliability": {
+      "phase": "completed",
+      "matchRate": 98.8,
+      "iterationCount": 1,
+      "qaStatus": "passed",
+      "documents": {
+        "plan": "docs/01-plan/features/gui-result-reliability.plan.md",
+        "analysis": "docs/03-analysis/gui-result-reliability.analysis.md",
+        "qa": "docs/05-qa/gui-result-reliability.qa-report.md",
+        "report": "docs/04-report/features/gui-result-reliability.report.md"
+      },
+      "successCriteria": [
+        "decode PNG and JPEG CAPTCHA bytes for the Tk GUI",
+        "reject malformed or oversized CAPTCHA images fail-closed",
+        "atomically save every successful GUI result immediately",
+        "keep successful result visible when persistence fails",
+        "pass automated regression, GUI smoke, and package build"
+      ],
+      "phaseTimestamps": {
+        "planStartedAt": "2026-08-28T12:53:47Z",
+        "planCompletedAt": "2026-08-28T12:53:47Z",
+        "doStartedAt": "2026-08-28T12:53:47Z",
+        "doCompletedAt": "2026-08-28T12:57:44Z",
+        "checkStartedAt": "2026-08-28T12:57:44Z",
+        "actIteration1CompletedAt": "2026-08-28T12:57:44Z",
+        "checkCompletedAt": "2026-08-28T12:57:44Z",
+        "qaStartedAt": "2026-08-28T12:57:44Z",
+        "qaCompletedAt": "2026-08-28T12:57:44Z",
+        "reportCompletedAt": "2026-08-28T12:57:44Z",
+        "completedAt": "2026-08-28T12:57:44Z"
+      },
+      "stateMachine": {"currentState": "completed"}
+    },
+    "integrated-desktop-gui": {
+      "phase": "completed",
+      "matchRate": 96.9,
+      "iterationCount": 0,
+      "qaStatus": "passed",
+      "documents": {
+        "plan": "docs/01-plan/features/integrated-desktop-gui.plan.md",
+        "design": "docs/02-design/features/integrated-desktop-gui.design.md",
+        "analysis": "docs/03-analysis/integrated-desktop-gui.analysis.md",
+        "qa": "docs/05-qa/integrated-desktop-gui.qa-report.md",
+        "report": "docs/04-report/features/integrated-desktop-gui.report.md"
+      },
+      "successCriteria": [
+        "show and answer CAPTCHA inside one persistent window",
+        "keep the Tk main loop responsive during generation and verification",
+        "support cancellation, status, logs, and result copy",
+        "preserve CLI behavior and package successfully"
+      ],
+      "phaseTimestamps": {
+        "planStartedAt": "2026-08-28T10:34:00Z",
+        "planCompletedAt": "2026-08-28T10:35:00Z",
+        "designStartedAt": "2026-08-28T10:35:00Z",
+        "designCompletedAt": "2026-08-28T10:36:00Z",
+        "doStartedAt": "2026-08-28T10:36:00Z",
+        "doCompletedAt": "2026-08-28T11:04:00Z",
+        "checkStartedAt": "2026-08-28T11:04:00Z",
+        "checkCompletedAt": "2026-08-28T11:05:00Z",
+        "qaStartedAt": "2026-08-28T11:05:00Z",
+        "qaCompletedAt": "2026-08-28T11:08:00Z",
+        "reportCompletedAt": "2026-08-28T11:10:00Z",
+        "completedAt": "2026-08-28T11:10:00Z"
+      },
+      "stateMachine": {"currentState": "completed"}
+    },
+    "safe-unused-policy-correction": {
+      "phase": "completed",
+      "matchRate": 100,
+      "iterationCount": 0,
+      "qaStatus": "passed",
+      "documents": {
+        "plan": "docs/01-plan/features/safe-unused-policy-correction.plan.md",
+        "analysis": "docs/03-analysis/safe-unused-policy-correction.analysis.md",
+        "qa": "docs/05-qa/safe-unused-policy-correction.qa-report.md",
+        "report": "docs/04-report/features/safe-unused-policy-correction.report.md"
+      },
+      "successCriteria": [
+        "safe-unused rejects invalid serial status",
+        "safe-unused accepts only purchase-date-unvalidated status",
+        "default workflow continues after invalid candidate",
+        "tests and policy documentation agree"
+      ],
+      "phaseTimestamps": {
+        "planStartedAt": "2026-08-28T10:29:00Z",
+        "planCompletedAt": "2026-08-28T10:30:00Z",
+        "doStartedAt": "2026-08-28T10:30:00Z",
+        "doCompletedAt": "2026-08-28T11:04:00Z",
+        "checkStartedAt": "2026-08-28T11:04:00Z",
+        "checkCompletedAt": "2026-08-28T11:05:00Z",
+        "qaStartedAt": "2026-08-28T11:05:00Z",
+        "qaCompletedAt": "2026-08-28T11:08:00Z",
+        "reportCompletedAt": "2026-08-28T11:10:00Z",
+        "completedAt": "2026-08-28T11:10:00Z"
+      },
+      "stateMachine": {"currentState": "completed"}
+    },
+    "request-pacing-and-ocr-warnings": {
+      "phase": "completed",
+      "matchRate": 97.4,
+      "iterationCount": 0,
+      "qaStatus": "passed",
+      "documents": {
+        "plan": "docs/01-plan/features/request-pacing-and-ocr-warnings.plan.md",
+        "analysis": "docs/03-analysis/request-pacing-and-ocr-warnings.analysis.md",
+        "qa": "docs/05-qa/request-pacing-and-ocr-warnings.qa-report.md",
+        "report": "docs/04-report/features/request-pacing-and-ocr-warnings.report.md"
+      },
+      "successCriteria": [
+        "use 5/5/3 second default request pacing",
+        "allow CAPTCHA delay override from the CLI",
+        "remove the observed CPU EasyOCR warnings without hiding unrelated warnings",
+        "pass automated regression tests"
+      ],
+      "phaseTimestamps": {
+        "planStartedAt": "2026-08-28T10:00:00Z",
+        "planCompletedAt": "2026-08-28T10:05:00Z",
+        "doStartedAt": "2026-08-28T10:05:00Z",
+        "doCompletedAt": "2026-08-28T10:14:00Z",
+        "checkStartedAt": "2026-08-28T10:14:00Z",
+        "checkCompletedAt": "2026-08-28T10:15:00Z",
+        "qaStartedAt": "2026-08-28T10:15:00Z",
+        "qaCompletedAt": "2026-08-28T10:22:00Z",
+        "reportCompletedAt": "2026-08-28T10:24:00Z",
+        "completedAt": "2026-08-28T10:24:00Z"
+      },
+      "stateMachine": {"currentState": "completed"}
+    },
+    "serial-generation-validation": {
+      "phase": "completed",
+      "matchRate": 93,
+      "iterationCount": 4,
+      "qaStatus": "passed",
+      "documents": {
+        "prd": "docs/00-pm/serial-generation-validation.prd.md",
+        "plan": "docs/01-plan/features/serial-generation-validation.plan.md",
+        "design": "docs/02-design/features/serial-generation-validation.design.md",
+        "analysis": "docs/03-analysis/serial-generation-validation.analysis.md",
+        "qa": "docs/05-qa/serial-generation-validation.qa-report.md",
+        "report": "docs/04-report/features/serial-generation-validation.report.md"
+      },
+      "successCriteria": [
+        "generate a complete SMBIOS candidate for a requested model",
+        "check each candidate through the Apple checker flow",
+        "repeat until the selected safe policy is satisfied",
+        "fail closed on infrastructure and unknown responses",
+        "pass automated tests and document setup and limitations"
+      ],
+      "phaseTimestamps": {
+        "pmCompletedAt": "2026-08-28T08:52:39Z",
+        "planCompletedAt": "2026-08-28T08:52:39Z",
+        "designStartedAt": "2026-08-28T08:52:39Z",
+        "designCompletedAt": "2026-08-28T08:55:00Z",
+        "doStartedAt": "2026-08-28T08:55:00Z",
+        "doCompletedAt": "2026-08-28T09:02:00Z",
+        "checkStartedAt": "2026-08-28T09:02:00Z",
+        "actIteration1CompletedAt": "2026-08-28T09:03:04Z",
+        "checkCompletedAt": "2026-08-28T09:25:00Z",
+        "qaStartedAt": "2026-08-28T09:25:00Z",
+        "qaCompletedAt": "2026-08-28T09:26:01Z",
+        "reportCompletedAt": "2026-08-28T09:26:01Z",
+        "completedAt": "2026-08-28T09:26:01Z"
+      },
+      "stateMachine": {"currentState": "completed"}
+    }
+  },
+  "history": [
+    {"feature": "captcha-workbench-usability", "from": null, "to": "plan", "at": "2026-08-28T13:32:27Z", "note": "PM skipped: user supplied concrete visual and input defects"},
+    {"feature": "captcha-workbench-usability", "from": "plan", "to": "do", "at": "2026-08-28T13:32:27Z", "note": "Design skipped: existing Tk workbench and thread boundaries are retained"},
+    {"feature": "captcha-workbench-usability", "from": "do", "to": "check", "at": "2026-08-28T13:38:27Z"},
+    {"feature": "captcha-workbench-usability", "from": "check", "to": "qa", "at": "2026-08-28T13:38:27Z", "matchRate": 99.3},
+    {"feature": "captcha-workbench-usability", "from": "qa", "to": "report", "at": "2026-08-28T13:38:27Z"},
+    {"feature": "captcha-workbench-usability", "from": "report", "to": "completed", "at": "2026-08-28T13:38:27Z", "matchRate": 99.3},
+    {"feature": "gui-result-reliability", "from": null, "to": "plan", "at": "2026-08-28T12:53:47Z", "note": "PM skipped: user supplied concrete defects and desired behavior"},
+    {"feature": "gui-result-reliability", "from": "plan", "to": "do", "at": "2026-08-28T12:53:47Z", "note": "Design skipped: existing GUI worker/UI queue boundaries are retained"},
+    {"feature": "gui-result-reliability", "from": "do", "to": "check", "at": "2026-08-28T12:57:44Z"},
+    {"feature": "gui-result-reliability", "from": "check", "to": "act", "at": "2026-08-28T12:57:44Z", "iteration": 1, "note": "Convert Pillow decompression-limit exception to user-facing fail-closed error"},
+    {"feature": "gui-result-reliability", "from": "act", "to": "check", "at": "2026-08-28T12:57:44Z", "iteration": 1, "matchRate": 98.8},
+    {"feature": "gui-result-reliability", "from": "check", "to": "qa", "at": "2026-08-28T12:57:44Z", "matchRate": 98.8},
+    {"feature": "gui-result-reliability", "from": "qa", "to": "report", "at": "2026-08-28T12:57:44Z"},
+    {"feature": "gui-result-reliability", "from": "report", "to": "completed", "at": "2026-08-28T12:57:44Z", "matchRate": 98.8},
+    {"feature": "integrated-desktop-gui", "from": null, "to": "plan", "at": "2026-08-28T10:34:00Z", "note": "PM skipped: user supplied concrete UX problem and outcome"},
+    {"feature": "integrated-desktop-gui", "from": "plan", "to": "design", "at": "2026-08-28T10:35:00Z"},
+    {"feature": "integrated-desktop-gui", "from": "design", "to": "do", "at": "2026-08-28T10:36:00Z"},
+    {"feature": "integrated-desktop-gui", "from": "do", "to": "check", "at": "2026-08-28T11:04:00Z"},
+    {"feature": "integrated-desktop-gui", "from": "check", "to": "qa", "at": "2026-08-28T11:05:00Z", "matchRate": 96.9},
+    {"feature": "integrated-desktop-gui", "from": "qa", "to": "report", "at": "2026-08-28T11:08:00Z"},
+    {"feature": "integrated-desktop-gui", "from": "report", "to": "completed", "at": "2026-08-28T11:10:00Z", "matchRate": 96.9},
+    {"feature": "safe-unused-policy-correction", "from": null, "to": "plan", "at": "2026-08-28T10:29:00Z", "note": "PM skipped: user supplied exact observed defect"},
+    {"feature": "safe-unused-policy-correction", "from": "plan", "to": "do", "at": "2026-08-28T10:30:00Z", "note": "Design skipped: one policy branch changes without API or module changes"},
+    {"feature": "safe-unused-policy-correction", "from": "do", "to": "check", "at": "2026-08-28T11:04:00Z"},
+    {"feature": "safe-unused-policy-correction", "from": "check", "to": "qa", "at": "2026-08-28T11:05:00Z", "matchRate": 100},
+    {"feature": "safe-unused-policy-correction", "from": "qa", "to": "report", "at": "2026-08-28T11:08:00Z"},
+    {"feature": "safe-unused-policy-correction", "from": "report", "to": "completed", "at": "2026-08-28T11:10:00Z", "matchRate": 100},
+    {"feature": "request-pacing-and-ocr-warnings", "from": null, "to": "plan", "at": "2026-08-28T10:00:00Z", "note": "PM skipped: small, user-specified maintenance change"},
+    {"feature": "request-pacing-and-ocr-warnings", "from": "plan", "to": "do", "at": "2026-08-28T10:05:00Z", "note": "Design skipped: existing module boundaries and optional constructor arguments retained"},
+    {"feature": "request-pacing-and-ocr-warnings", "from": "do", "to": "check", "at": "2026-08-28T10:14:00Z"},
+    {"feature": "request-pacing-and-ocr-warnings", "from": "check", "to": "qa", "at": "2026-08-28T10:15:00Z", "matchRate": 97.4},
+    {"feature": "request-pacing-and-ocr-warnings", "from": "qa", "to": "report", "at": "2026-08-28T10:22:00Z"},
+    {"feature": "request-pacing-and-ocr-warnings", "from": "report", "to": "completed", "at": "2026-08-28T10:24:00Z", "matchRate": 97.4},
+    {"feature": "serial-generation-validation", "from": null, "to": "pm", "at": "2026-08-28T08:52:39Z"},
+    {"feature": "serial-generation-validation", "from": "pm", "to": "plan", "at": "2026-08-28T08:52:39Z"},
+    {"feature": "serial-generation-validation", "from": "plan", "to": "design", "at": "2026-08-28T08:52:39Z"},
+    {"feature": "serial-generation-validation", "from": "design", "to": "do", "at": "2026-08-28T08:55:00Z"},
+    {"feature": "serial-generation-validation", "from": "do", "to": "check", "at": "2026-08-28T09:02:00Z"},
+    {"feature": "serial-generation-validation", "from": "check", "to": "act", "at": "2026-08-28T09:02:30Z"},
+    {"feature": "serial-generation-validation", "from": "act", "to": "check", "at": "2026-08-28T09:03:04Z", "iteration": 1, "matchRate": 98},
+    {"feature": "serial-generation-validation", "from": "check", "to": "act", "at": "2026-08-28T09:05:00Z", "iteration": 2},
+    {"feature": "serial-generation-validation", "from": "act", "to": "check", "at": "2026-08-28T09:08:00Z", "iteration": 2},
+    {"feature": "serial-generation-validation", "from": "check", "to": "act", "at": "2026-08-28T09:10:00Z", "iteration": 3},
+    {"feature": "serial-generation-validation", "from": "act", "to": "check", "at": "2026-08-28T09:17:00Z", "iteration": 3},
+    {"feature": "serial-generation-validation", "from": "check", "to": "act", "at": "2026-08-28T09:17:30Z", "iteration": 4},
+    {"feature": "serial-generation-validation", "from": "act", "to": "check", "at": "2026-08-28T09:25:00Z", "iteration": 4, "matchRate": 93},
+    {"feature": "serial-generation-validation", "from": "check", "to": "qa", "at": "2026-08-28T09:25:00Z"},
+    {"feature": "serial-generation-validation", "from": "qa", "to": "report", "at": "2026-08-28T09:26:01Z"},
+    {"feature": "serial-generation-validation", "from": "report", "to": "completed", "at": "2026-08-28T09:26:01Z", "matchRate": 93}
+  ],
+  "pipeline": {},
+  "session": {}
+}
