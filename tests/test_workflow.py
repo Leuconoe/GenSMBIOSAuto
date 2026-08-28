@@ -52,10 +52,12 @@ class WorkflowTests(unittest.TestCase):
                 checker_retries=-1,
             )
 
-    def test_skip_on_captcha_failure_moves_to_next_candidate(self):
+    def test_unattended_retries_same_serial_then_moves_on(self):
+        captcha_fail = CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True)
         generator = QueueGenerator(record("SERIAL1"), record("SERIAL2"))
         checker = QueueChecker(
-            CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True),
+            captcha_fail,
+            captcha_fail,
             CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
         )
         sleeps = []
@@ -64,17 +66,48 @@ class WorkflowTests(unittest.TestCase):
             checker=checker,
             model="iMac19,1",
             checker_retries=3,
-            candidate_delay=5.0,
+            retry_delay=10.0,
             sleep=sleeps.append,
-            skip_on_captcha_failure=True,
+            unattended=True,
+        )
+        # same serial retried after a CAPTCHA failure, accepted on 3rd round
+        self.assertEqual(result.smbios.system_serial, "SERIAL1")
+        self.assertEqual(result.check_attempts, 3)
+        self.assertEqual(checker.serials, ["SERIAL1"] * 3)
+        self.assertEqual(sleeps, [10.0, 20.0])
+
+    def test_unattended_abandons_serial_after_retries_instead_of_aborting(self):
+        captcha_fail = CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True)
+        generator = QueueGenerator(record("SERIAL1"), record("SERIAL2"))
+        checker = QueueChecker(
+            captcha_fail,
+            captcha_fail,
+            CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
+        )
+        result = find_acceptable_serial(
+            generator=generator,
+            checker=checker,
+            model="iMac19,1",
+            checker_retries=1,
+            sleep=lambda _s: None,
+            unattended=True,
         )
         self.assertEqual(result.smbios.system_serial, "SERIAL2")
         self.assertEqual(result.candidate_attempts, 2)
-        self.assertEqual(checker.serials, ["SERIAL1", "SERIAL2"])
-        # only the candidate delay, no same-candidate backoff
-        self.assertEqual(sleeps, [5.0])
+        self.assertEqual(checker.serials, ["SERIAL1", "SERIAL1", "SERIAL2"])
 
-    def test_skip_flag_does_not_affect_other_retryable_states(self):
+    def test_attended_mode_still_aborts_after_captcha_retries(self):
+        captcha_fail = CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True)
+        with self.assertRaises(VerificationError):
+            find_acceptable_serial(
+                generator=QueueGenerator(record("SERIAL1")),
+                checker=QueueChecker(captcha_fail, captcha_fail),
+                model="iMac19,1",
+                checker_retries=1,
+                sleep=lambda _s: None,
+            )
+
+    def test_unattended_does_not_affect_other_retryable_states(self):
         generator = QueueGenerator(record("SERIAL1"))
         checker = QueueChecker(
             CheckResult(SerialStatus.RATE_LIMITED, "limit", True),
@@ -85,7 +118,7 @@ class WorkflowTests(unittest.TestCase):
             checker=checker,
             model="iMac19,1",
             sleep=lambda _s: None,
-            skip_on_captcha_failure=True,
+            unattended=True,
         )
         self.assertEqual(result.check_attempts, 2)
 

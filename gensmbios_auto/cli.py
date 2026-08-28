@@ -31,6 +31,13 @@ from .models import (
 from .workflow import AttemptEvent, find_acceptable_serial
 
 
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("1 이상의 정수를 입력하세요.")
+    return parsed
+
+
 def non_negative_int(value: str) -> int:
     parsed = int(value)
     if parsed < 0:
@@ -99,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--retry-delay",
         type=non_negative_float,
-        default=10.0,
+        default=30.0,
         help="검증 재시도 기본 대기 초",
     )
     parser.add_argument(
@@ -133,9 +140,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"local-llm 서버 API 키 (선택, 기본: {LOCAL_LLM_API_KEY_ENV} 환경 변수)",
     )
     parser.add_argument(
-        "--skip-on-captcha-failure",
+        "--captcha-attempts",
+        type=positive_int,
+        default=3,
+        help="한 검증 세션에서 시도할 CAPTCHA 개수 (기본: 3)",
+    )
+    parser.add_argument(
+        "--unattended",
         action="store_true",
-        help="CAPTCHA를 6회 안에 풀지 못한 후보는 재시도 없이 버리고 다음 후보로 넘어감",
+        help=(
+            "무인 모드: CAPTCHA 실패 시 같은 후보를 --checker-retries회 새 세션으로 "
+            "재시도하고, 그래도 실패하면 중단하지 않고 다음 후보로 넘어감"
+        ),
     )
     parser.add_argument(
         "--timeout", type=positive_float, default=10.0, help="Apple HTTP timeout 초"
@@ -218,7 +234,9 @@ def run(
             solver=solver,
             timeout=args.timeout,
             captcha_delay=args.captcha_delay,
+            captcha_attempts=args.captcha_attempts,
             min_solver_confidence=args.solver_confidence,
+            log=None if args.quiet else (lambda message: print(f"  · {message}", file=stderr)),
         )
 
         def report(event: AttemptEvent) -> None:
@@ -237,7 +255,7 @@ def run(
             policy=AcceptancePolicy(args.policy),
             max_candidates=args.max_candidates,
             checker_retries=args.checker_retries,
-            skip_on_captcha_failure=args.skip_on_captcha_failure,
+            unattended=args.unattended,
             candidate_delay=args.candidate_delay,
             retry_delay=args.retry_delay,
             on_attempt=report,

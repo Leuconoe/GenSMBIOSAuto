@@ -377,9 +377,11 @@ def classify_validation_payload(payload: Any, http_status: int) -> CheckResult |
         if token.startswith("CAPTCHA_") and any(
             marker in token for marker in ("NOT_MATCH", "INVALID", "EXPIRED")
         ):
+            reason = "만료되었습니다" if "EXPIRED" in token else "일치하지 않습니다"
+            detail = f" · {message}" if message else ""
             return CheckResult(
                 SerialStatus.CAPTCHA_REJECTED,
-                "CAPTCHA 답이 일치하지 않거나 만료되었습니다.",
+                f"CAPTCHA 답이 {reason} ({token}{detail})",
                 True,
                 http_status,
             )
@@ -424,11 +426,12 @@ class AppleSerialChecker:
         solver: CaptchaSolver | None = None,
         base_url: str = "https://checkcoverage.apple.com",
         timeout: float = 10.0,
-        captcha_attempts: int = 6,
+        captcha_attempts: int = 3,
         captcha_delay: float = 5.0,
         min_solver_confidence: float = 0.25,
         locale: str = "en_US",
         sleep: Callable[[float], None] = time.sleep,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         if captcha_delay < 0:
             raise ValueError("captcha_delay는 0 이상이어야 합니다.")
@@ -449,6 +452,11 @@ class AppleSerialChecker:
         self.min_solver_confidence = min_solver_confidence
         self.locale = locale
         self.sleep = sleep
+        self.log = log
+
+    def _emit(self, message: str) -> None:
+        if self.log is not None:
+            self.log(message)
 
     def _wait_for_next_captcha(self, attempt: int) -> None:
         """Back off linearly between CAPTCHA fetches: delay, 2*delay, 3*delay…"""
@@ -572,6 +580,7 @@ class AppleSerialChecker:
         for attempt in range(self.captcha_attempts):
             captcha, error = self._get_captcha(csrf_token)
             if error is not None:
+                self._emit(f"CAPTCHA 요청 실패 · {error.message}")
                 return error
             if captcha is None:
                 return CheckResult(
@@ -580,6 +589,11 @@ class AppleSerialChecker:
                     True,
                 )
             image, captcha_type = captcha
+            self._emit(
+                f"CAPTCHA {attempt + 1}/{self.captcha_attempts} 수신 "
+                f"({len(image)} bytes, type={captcha_type})"
+            )
+            solve_started = time.monotonic()
             try:
                 answer, confidence = self.solver.solve(image)
             except ConfigurationError:
@@ -590,9 +604,17 @@ class AppleSerialChecker:
                     f"CAPTCHA 자동 인식 실패: {type(exc).__name__}",
                     True,
                 )
+            elapsed = time.monotonic() - solve_started
             if not 4 <= len(answer) <= 12 or confidence < self.min_solver_confidence:
+                self._emit(
+                    f"CAPTCHA 답 {answer or '없음'!r} (신뢰도 {confidence:.2f}, "
+                    f"{elapsed:.1f}s) · 제출 기준 미달, 새 CAPTCHA 요청"
+                )
                 self._wait_for_next_captcha(attempt)
                 continue
+            self._emit(
+                f"CAPTCHA 답 {answer!r} (신뢰도 {confidence:.2f}, {elapsed:.1f}s) 제출"
+            )
             try:
                 response = self.session.post(
                     f"{self.base_url}/api/v1/captchaValidate?locale={self.locale}",
@@ -622,10 +644,17 @@ class AppleSerialChecker:
                 )
             result = classify_validation_payload(payload, status)
             if result is None:
-                return self._coverage_result(csrf_token)
+                self._emit(f"CAPTCHA 통과 (HTTP {status}) · coverage 조회")
+                coverage = self._coverage_result(csrf_token)
+                self._emit(
+                    f"coverage 결과 · {coverage.status.value} · {coverage.message}"
+                )
+                return coverage
             if result.status is SerialStatus.CAPTCHA_REJECTED:
+                self._emit(f"CAPTCHA 거부 (HTTP {status}) · {result.message}")
                 self._wait_for_next_captcha(attempt)
                 continue
+            self._emit(f"검증 응답 · {result.status.value} · {result.message}")
             return result
         return CheckResult(
             SerialStatus.CAPTCHA_REJECTED,

@@ -43,16 +43,17 @@ def find_acceptable_serial(
     max_candidates: int = 0,
     checker_retries: int = 3,
     candidate_delay: float = 10.0,
-    retry_delay: float = 10.0,
+    retry_delay: float = 30.0,
     sleep: Callable[[float], None] = time.sleep,
     on_attempt: Callable[[AttemptEvent], None] | None = None,
-    skip_on_captcha_failure: bool = False,
+    unattended: bool = False,
 ) -> WorkflowResult:
     """Generate candidates until ``policy`` accepts one.
 
-    With ``skip_on_captcha_failure`` a candidate whose CAPTCHAs could not be
-    solved is abandoned immediately and the next candidate is generated,
-    instead of retrying the same candidate and finally aborting.
+    In ``unattended`` mode a candidate whose CAPTCHAs could not be solved is
+    retried with a fresh session (same serial) up to ``checker_retries`` more
+    times, and then abandoned for the next candidate instead of aborting the
+    whole run.
     """
     if max_candidates < 0:
         raise ValueError("max_candidates는 0 이상이어야 합니다.")
@@ -78,18 +79,18 @@ def find_acceptable_serial(
                     "Apple 응답 형식을 판별할 수 없어 안전하게 중단했습니다. "
                     "checker 분류 규칙을 확인하세요."
                 )
-            if (
-                skip_on_captcha_failure
-                and result.status is SerialStatus.CAPTCHA_REJECTED
-            ):
-                break
             if result.retryable:
                 if check_attempt > checker_retries:
+                    if (
+                        unattended
+                        and result.status is SerialStatus.CAPTCHA_REJECTED
+                    ):
+                        break
                     raise VerificationError(
                         f"같은 후보 검증을 {check_attempt}회 시도했지만 복구되지 않았습니다: "
                         f"{result.message}"
                     )
-                sleep(min(120.0, retry_delay * (2 ** (check_attempt - 1))))
+                sleep(min(180.0, retry_delay * (2 ** (check_attempt - 1))))
                 continue
             break
         if max_candidates and candidate_attempt >= max_candidates:

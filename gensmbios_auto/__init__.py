@@ -3,4 +3,4 @@
 from .models import AcceptancePolicy, CheckResult, SerialStatus, SmbiosRecord
 
 __all__ = ["AcceptancePolicy", "CheckResult", "SerialStatus", "SmbiosRecord"]
-__version__ = "0.2.1"
+__version__ = "0.3.0"

@@ -81,11 +81,15 @@ LM Studio / Unsloth Studio / 직접 입력), Base URL, 모델, 선택적 API 키
 서버 연결 실패, 모델 없음(404), 이미지 미지원(400)은 설정 오류로 보고 검사를 중단합니다.
 소형 비전 모델은 CAPTCHA를 거절하거나 오독할 수 있으며, 그 경우 수동 입력으로 넘어갑니다.
 
-완전 무인 실행을 원하면 GUI의 `인식 실패 시 수동 입력 대신 다음 시리얼로 넘김`을 켜거나
-CLI에 `--skip-on-captcha-failure`를 주세요. 자동 인식이 실패하면 사람에게 묻지 않고 다음
-CAPTCHA를 요청하고, 한 후보에서 CAPTCHA 6회를 모두 실패하면 그 후보를 버리고 바로 새
-후보를 만듭니다(같은 후보 재시도·종료 코드 4 없음). Apple 요청 제한(rate limit)과 서비스
-오류는 이 옵션과 무관하게 같은 후보로 백오프 재시도합니다.
+완전 무인 실행을 원하면 GUI의 `무인 모드 · 인식 실패 시 수동 입력 없이 자동 재시도`를
+켜거나 CLI에 `--unattended`를 주세요. 자동 인식이 실패하면 사람에게 묻지 않고 다음
+CAPTCHA를 요청합니다. 한 세션에서 CAPTCHA 3회(`--captcha-attempts`)를 모두 실패하면
+**같은 시리얼**을 새 세션으로 다시 검사하고(`--checker-retries`, 기본 3회, 30→60→120초
+백오프로 Apple 쿨다운 회피), 그래도 실패하면 중단(종료 코드 4)하지 않고 다음 후보로 넘어갑니다. Apple 요청
+제한(rate limit)과 서비스 오류는 이 옵션과 무관하게 같은 후보로 백오프 재시도합니다.
+
+진행 로그에는 CAPTCHA 수신, 인식된 답·신뢰도·소요 시간, 제출 결과(통과 / 거부 사유와
+Apple 오류 토큰), coverage 조회 결과가 단계별로 남습니다.
 
 > 클라우드 LLM(OpenRouter 비전 모델, Codex CLI)은 검토 후 제외했습니다. 무료 비전
 > 모델은 대부분 이미지 입력을 지원하지 않거나 요청 제한이 낮고, Codex CLI는 CAPTCHA
@@ -113,11 +117,11 @@ python -m gensmbios_auto iMacPro1,1 --macserial C:\tools\macserial.exe
 기본 요청 간격은 다음과 같습니다.
 
 - 탈락한 후보에서 새 후보로 이동: 10초
-- 동일 후보의 일시 오류(rate limit·서비스 오류) 재검사: 10초 → 20초 → 40초 (최대 120초)
+- 동일 후보 재검사(CAPTCHA 실패·rate limit·서비스 오류): 30초 → 60초 → 120초 (최대 180초)
 - 인식/입력 오류 또는 CAPTCHA 불일치 후 다음 CAPTCHA: 5초 → 10초 → 15초 … (시도마다 증가, 최대 60초)
 
-즉 한 후보에서 CAPTCHA 6회를 모두 실패하면 약 75초, 무인(skip) 모드에서 후보를 버리고
-다음 후보로 넘어가면 10초를 더 기다립니다. Apple의 요청 제한은 IP 기준이므로 간격을
+즉 한 세션에서 CAPTCHA 3회를 모두 실패하면 30초 뒤 같은 후보를 다시 검사하고(백오프
+30→60→120초), 다음 후보로 넘어갈 때 10초를 더 기다립니다. Apple의 요청 제한은 IP 기준이므로 간격을
 더 줄이면 `rate-limited`·`CAPTCHA_SESSION_BLOCKED` 응답이 늘어납니다.
 
 `--candidate-delay`, `--retry-delay`, `--captcha-delay`로 각각 변경할 수 있습니다.
@@ -134,7 +138,7 @@ python -m gensmbios_auto iMacPro1,1 --macserial C:\tools\macserial.exe
 rate limit, CAPTCHA 실패는 **같은 후보**로 지수 백오프 재시도합니다. 알려지지 않은 응답은
 Apple 페이지 변경 가능성이 있으므로 즉시 fail-closed 중단합니다.
 
-한 검사에서 CAPTCHA 6개를 해결하지 못하면 동일 후보로 검사를 최대
+한 검사에서 CAPTCHA 3개를 해결하지 못하면 동일 후보로 검사를 최대
 `--checker-retries`회 다시 시작하며, 모두 실패하면 종료 코드 4로 멈춥니다.
 이 경우 새 시리얼을 탈락시킨 것이 아니므로 같은 명령을 나중에 다시 실행하세요. 반복 실패
 중에는 Apple의 요청 제한이 해제될 시간을 두는 것이 좋습니다.

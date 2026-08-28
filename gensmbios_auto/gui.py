@@ -91,7 +91,7 @@ class GuiSettings:
     llm_url: str = ""
     llm_model: str = DEFAULT_LOCAL_LLM_MODEL
     llm_api_key: str = ""
-    skip_on_captcha_failure: bool = False
+    unattended: bool = False
 
     @classmethod
     def parse(
@@ -109,7 +109,7 @@ class GuiSettings:
         llm_url: str = "",
         llm_model: str = DEFAULT_LOCAL_LLM_MODEL,
         llm_api_key: str = "",
-        skip_on_captcha_failure: bool = False,
+        unattended: bool = False,
     ) -> GuiSettings:
         normalized_model = model.strip()
         if not normalized_model:
@@ -156,7 +156,7 @@ class GuiSettings:
             normalized_url,
             normalized_llm_model or DEFAULT_LOCAL_LLM_MODEL,
             llm_api_key.strip(),
-            bool(skip_on_captcha_failure) and normalized_mode != "manual",
+            bool(unattended) and normalized_mode != "manual",
         )
 
     def build_auto_solver(self) -> CaptchaSolver | None:
@@ -478,7 +478,7 @@ class GenSmbiosAutoApp:
         self.max_candidates_var = tk.StringVar(value="0")
         self.checker_retries_var = tk.StringVar(value="3")
         self.candidate_delay_var = tk.StringVar(value="10")
-        self.retry_delay_var = tk.StringVar(value="10")
+        self.retry_delay_var = tk.StringVar(value="30")
         self.captcha_delay_var = tk.StringVar(value="5")
         self.timeout_var = tk.StringVar(value="10")
         self.captcha_mode_var = tk.StringVar(value=CAPTCHA_MODES["manual"])
@@ -685,7 +685,7 @@ class GenSmbiosAutoApp:
         self._settings_widgets.append(self.captcha_mode_combo)
         self.skip_on_failure_check = ttk.Checkbutton(
             solver_frame,
-            text="인식 실패 시 수동 입력 대신 다음 시리얼로 넘김",
+            text="무인 모드 · 인식 실패 시 수동 입력 없이 자동 재시도",
             variable=self.skip_on_failure_var,
         )
         self.skip_on_failure_check.grid(row=1, column=0, sticky="w", pady=(6, 0))
@@ -694,7 +694,8 @@ class GenSmbiosAutoApp:
             solver_frame,
             text=(
                 "꺼져 있으면 자동 인식 실패 시 수동 입력으로 넘어갑니다. "
-                "켜면 CAPTCHA 6회 실패 후 해당 시리얼을 버리고 새 후보를 만듭니다."
+                "켜면 CAPTCHA 3회 실패 시 같은 시리얼을 새 세션으로 다시 검사하고, "
+                "검증 재시도 횟수를 넘기면 다음 시리얼로 넘어갑니다."
             ),
             style="Muted.Panel.TLabel",
             wraplength=210,
@@ -853,7 +854,7 @@ class GenSmbiosAutoApp:
             llm_url=self.llm_url_var.get(),
             llm_model=self.llm_model_var.get(),
             llm_api_key=self.llm_api_key_var.get(),
-            skip_on_captcha_failure=self.skip_on_failure_var.get(),
+            unattended=self.skip_on_failure_var.get(),
         )
 
     def _start(self) -> None:
@@ -868,7 +869,7 @@ class GenSmbiosAutoApp:
             auto_solver=settings.build_auto_solver(),
             on_auto=self._present_auto_captcha,
             on_fallback=self._note_captcha_fallback,
-            fallback_to_human=not settings.skip_on_captcha_failure,
+            fallback_to_human=not settings.unattended,
         )
         self._seen_serials.clear()
         self._clear_result()
@@ -885,9 +886,9 @@ class GenSmbiosAutoApp:
             self._append_log(
                 f"CAPTCHA 자동 인식: {CAPTCHA_MODES[settings.captcha_mode]}{detail}"
             )
-            if settings.skip_on_captcha_failure:
+            if settings.unattended:
                 self._append_log(
-                    "인식 실패 시 수동 입력 없이 다음 시리얼로 넘어갑니다."
+                    "무인 모드 · CAPTCHA 3회 실패 시 같은 시리얼을 다시 검사합니다."
                 )
         self._set_running(True)
         self._set_status("실행 중 · 후보를 생성하고 있습니다.")
@@ -906,6 +907,7 @@ class GenSmbiosAutoApp:
                 timeout=settings.timeout,
                 captcha_delay=settings.captcha_delay,
                 sleep=self._interruptible_sleep,
+                log=self._log_from_worker,
             )
             result = find_acceptable_serial(
                 generator=generator,
@@ -914,7 +916,7 @@ class GenSmbiosAutoApp:
                 policy=settings.policy,
                 max_candidates=settings.max_candidates,
                 checker_retries=settings.checker_retries,
-                skip_on_captcha_failure=settings.skip_on_captcha_failure,
+                unattended=settings.unattended,
                 candidate_delay=settings.candidate_delay,
                 retry_delay=settings.retry_delay,
                 sleep=self._interruptible_sleep,
@@ -943,6 +945,9 @@ class GenSmbiosAutoApp:
                         result, saved_path=saved_path
                     )
                 )
+
+    def _log_from_worker(self, message: str) -> None:
+        self._post_ui(lambda message=message: self._append_log(f"  · {message}"))
 
     def _interruptible_sleep(self, seconds: float) -> None:
         if self._stop_event.wait(seconds):

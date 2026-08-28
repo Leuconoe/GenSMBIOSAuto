@@ -192,6 +192,39 @@ class CheckerContractTests(unittest.TestCase):
         self.assertEqual(len(session.post_calls), 2)
         self.assertEqual(sleeps, [5.0, 10.0])
 
+    def test_logs_each_captcha_stage(self):
+        logs = []
+        session = FakeSession(
+            gets=[
+                page_response(),
+                captcha_response(),
+                captcha_response(),
+                FakeResponse(b"Purchase Date not Validated"),
+            ],
+            posts=[
+                validation_error("CAPTCHA_IMAGE_NOT_MATCH", "Wrong answer"),
+                FakeResponse(payload={"data": {"validated": True}}),
+            ],
+        )
+        checker = AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("BAD1", 0.9), ("GOOD", 0.9)),
+            captcha_attempts=3,
+            sleep=lambda _s: None,
+            log=logs.append,
+        )
+        result = checker.check("SERIAL")
+        self.assertEqual(result.status, SerialStatus.PURCHASE_DATE_UNVALIDATED)
+        joined = "\n".join(logs)
+        self.assertIn("CAPTCHA 1/3 수신", joined)
+        self.assertIn("'BAD1'", joined)
+        self.assertIn("CAPTCHA 거부", joined)
+        self.assertIn("CAPTCHA_IMAGE_NOT_MATCH", joined)
+        self.assertIn("Wrong answer", joined)
+        self.assertIn("'GOOD'", joined)
+        self.assertIn("CAPTCHA 통과", joined)
+        self.assertIn("coverage 결과 · purchase-date-unvalidated", joined)
+
     def test_missing_token_and_network_error_are_retryable(self):
         missing = AppleSerialChecker(
             session=FakeSession([FakeResponse(b"<html></html>")], []),

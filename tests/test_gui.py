@@ -96,12 +96,12 @@ class GuiSettingsTests(unittest.TestCase):
                 **common,
                 captcha_mode="local-llm",
                 llm_url="http://x/v1",
-                skip_on_captcha_failure=True,
-            ).skip_on_captcha_failure
+                unattended=True,
+            ).unattended
         )
         # skipping is meaningless without an automatic solver
         self.assertFalse(
-            GuiSettings.parse(**common, skip_on_captcha_failure=True).skip_on_captcha_failure
+            GuiSettings.parse(**common, unattended=True).unattended
         )
         with self.assertRaises(ValueError):
             GuiSettings.parse(**common, captcha_mode="local-llm", llm_url="")
