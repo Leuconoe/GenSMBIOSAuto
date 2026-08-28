@@ -46,7 +46,14 @@ def find_acceptable_serial(
     retry_delay: float = 5.0,
     sleep: Callable[[float], None] = time.sleep,
     on_attempt: Callable[[AttemptEvent], None] | None = None,
+    skip_on_captcha_failure: bool = False,
 ) -> WorkflowResult:
+    """Generate candidates until ``policy`` accepts one.
+
+    With ``skip_on_captcha_failure`` a candidate whose CAPTCHAs could not be
+    solved is abandoned immediately and the next candidate is generated,
+    instead of retrying the same candidate and finally aborting.
+    """
     if max_candidates < 0:
         raise ValueError("max_candidates는 0 이상이어야 합니다.")
     if checker_retries < 0:
@@ -71,6 +78,11 @@ def find_acceptable_serial(
                     "Apple 응답 형식을 판별할 수 없어 안전하게 중단했습니다. "
                     "checker 분류 규칙을 확인하세요."
                 )
+            if (
+                skip_on_captcha_failure
+                and result.status is SerialStatus.CAPTCHA_REJECTED
+            ):
+                break
             if result.retryable:
                 if check_attempt > checker_retries:
                     raise VerificationError(

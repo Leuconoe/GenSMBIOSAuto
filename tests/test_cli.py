@@ -4,8 +4,17 @@ import json
 import unittest
 from unittest.mock import patch
 
-from gensmbios_auto.checker import ManualCaptchaSolver
-from gensmbios_auto.cli import build_parser, mask_serial, positive_float, run
+from gensmbios_auto.checker import (
+    ManualCaptchaSolver,
+    OpenAICompatibleCaptchaSolver,
+)
+from gensmbios_auto.cli import (
+    build_parser,
+    build_solver,
+    mask_serial,
+    positive_float,
+    run,
+)
 from gensmbios_auto.models import (
     AcceptancePolicy,
     CheckResult,
@@ -67,14 +76,33 @@ class CliTests(unittest.TestCase):
                 "--captcha-delay",
                 "4",
                 "--captcha-mode",
-                "easyocr",
+                "local-llm",
             ]
         )
         self.assertEqual(
             (custom.candidate_delay, custom.retry_delay, custom.captcha_delay),
             (7.0, 11.0, 4.0),
         )
-        self.assertEqual(custom.captcha_mode, "easyocr")
+        self.assertEqual(custom.captcha_mode, "local-llm")
+
+    def test_build_solver_maps_modes(self):
+        parser = build_parser()
+        self.assertIsInstance(build_solver("manual"), ManualCaptchaSolver)
+        llm = build_solver(
+            "local-llm", llm_url="http://localhost:1234/v1", llm_model="m", llm_api_key="k"
+        )
+        self.assertIsInstance(llm, OpenAICompatibleCaptchaSolver)
+        self.assertEqual(llm.endpoint, "http://localhost:1234/v1/chat/completions")
+        with self.assertRaises(ValueError):
+            build_solver("easyocr")
+        args = parser.parse_args(
+            ["iMac19,1", "--captcha-mode", "local-llm", "--llm-url", "http://h:1/v1", "--llm-model", "m"]
+        )
+        self.assertEqual((args.captcha_mode, args.llm_url, args.llm_model), ("local-llm", "http://h:1/v1", "m"))
+        self.assertFalse(args.skip_on_captcha_failure)
+        self.assertTrue(parser.parse_args(["iMac19,1", "--skip-on-captcha-failure"]).skip_on_captcha_failure)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["iMac19,1", "--captcha-mode", "magic"])
 
     @patch(
         "gensmbios_auto.cli.MacSerialGenerator",

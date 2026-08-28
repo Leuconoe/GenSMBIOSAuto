@@ -5,12 +5,11 @@ from __future__ import annotations
 import base64
 import html
 import json
+import os
 import re
-import string
 import sys
 import tempfile
 import time
-import warnings
 import webbrowser
 from collections.abc import Callable
 from html.parser import HTMLParser
@@ -48,64 +47,6 @@ class _CsrfTokenParser(HTMLParser):
 
 class CaptchaSolver(Protocol):
     def solve(self, image: bytes) -> tuple[str, float]: ...
-
-
-class EasyOcrSolver:
-    """Load EasyOCR only when the first CAPTCHA must be solved."""
-
-    def __init__(self) -> None:
-        self._reader: Any = None
-
-    def _get_reader(self) -> Any:
-        if self._reader is None:
-            try:
-                import easyocr
-            except ImportError as exc:
-                raise ConfigurationError(
-                    "EasyOCR가 필요합니다. `python -m pip install -e .[ocr]`를 실행하세요."
-                ) from exc
-            # EasyOCR's download progress bar uses glyphs that can raise
-            # UnicodeEncodeError in non-interactive Windows code pages.
-            self._reader = easyocr.Reader(
-                ["en"], gpu=False, verbose=False, quantize=False
-            )
-        return self._reader
-
-    def solve(self, image: bytes) -> tuple[str, float]:
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-                handle.write(image)
-                temp_path = Path(handle.name)
-            with warnings.catch_warnings():
-                # EasyOCR 1.7.x hard-codes pin_memory=True even on CPU. Hide
-                # only PyTorch's resulting no-accelerator warning here.
-                warnings.filterwarnings(
-                    "ignore",
-                    message=(
-                        r"'pin_memory' argument is set as true but no accelerator "
-                        r"is found.*"
-                    ),
-                    category=UserWarning,
-                )
-                results = self._get_reader().readtext(
-                    str(temp_path),
-                    allowlist=string.ascii_letters + string.digits,
-                    decoder="beamsearch",
-                    beamWidth=10,
-                )
-        finally:
-            if temp_path is not None:
-                try:
-                    temp_path.unlink()
-                except OSError:
-                    pass
-        if not results:
-            return "", 0.0
-        best = max(results, key=lambda result: float(result[2]))
-        # CAPTCHA answers are case-sensitive; preserve EasyOCR's letter case.
-        answer = re.sub(r"[^A-Za-z0-9]", "", str(best[1]))
-        return answer, float(best[2])
 
 
 class ManualCaptchaSolver:
@@ -151,6 +92,156 @@ class ManualCaptchaSolver:
                 except OSError:
                     pass
         answer = re.sub(r"[^A-Za-z0-9]", "", raw_answer.strip())
+        return answer, 1.0 if answer else 0.0
+
+
+LOCAL_LLM_PROMPT = (
+    "This image is a text CAPTCHA. Transcribe the characters exactly as shown, "
+    "preserving letter case. Reply with only the characters, no spaces, "
+    "no punctuation, no explanation."
+)
+LOCAL_LLM_API_KEY_ENV = "LOCAL_LLM_API_KEY"
+LOCAL_LLM_PRESETS: dict[str, tuple[str, str]] = {
+    # key: (label, default base URL). "custom" keeps whatever the user typed.
+    "ollama": ("Ollama", "http://localhost:11434/v1"),
+    "lmstudio": ("LM Studio", "http://localhost:1234/v1"),
+    "unsloth": ("Unsloth Studio", "http://127.0.0.1:8888/v1"),
+    "custom": ("직접 입력", ""),
+}
+DEFAULT_LOCAL_LLM_URL = LOCAL_LLM_PRESETS["ollama"][1]
+DEFAULT_LOCAL_LLM_MODEL = "qwen2.5vl"
+
+
+def extract_captcha_answer(text: str) -> str:
+    """Pull one 4–12 character alphanumeric token out of a model reply."""
+
+    cleaned = text.strip().strip("`\"'*").strip()
+    # Drop <think>…</think> blocks emitted by reasoning models.
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.S).strip()
+    if re.fullmatch(r"[A-Za-z0-9]{4,12}", cleaned):
+        return cleaned
+    # Chatty reply. Accept only an explicit "…: TOKEN" trailer so that prose
+    # such as "I cannot read it" never becomes an answer.
+    if ":" in cleaned:
+        tail = cleaned.rsplit(":", 1)[1].strip().strip("`\"'*.").strip()
+        if re.fullmatch(r"[A-Za-z0-9]{4,12}", tail):
+            return tail
+    return ""
+
+
+def _api_error_detail(response: Any) -> str:
+    """Return an OpenAI-style error message from a response body, or ''."""
+    try:
+        body = response.json()
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            return str(error.get("message") or "").strip()[:200]
+        if isinstance(error, str):
+            return error.strip()[:200]
+    except Exception:  # noqa: BLE001 - best-effort diagnostics only
+        pass
+    return ""
+
+
+class OpenAICompatibleCaptchaSolver:
+    """Ask a local vision model behind an OpenAI-compatible chat API.
+
+    Works with Ollama, LM Studio, Unsloth Studio and any other server that
+    exposes ``POST {base_url}/chat/completions``.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        session: Any | None = None,
+        timeout: float = 120.0,
+    ) -> None:
+        self.base_url = (base_url or DEFAULT_LOCAL_LLM_URL).strip().rstrip("/")
+        self.model = (model or DEFAULT_LOCAL_LLM_MODEL).strip()
+        self.api_key = (
+            api_key if api_key is not None else os.environ.get(LOCAL_LLM_API_KEY_ENV, "")
+        ).strip()
+        self.timeout = timeout
+        self._session = session
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.base_url}/chat/completions"
+
+    def _get_session(self) -> Any:
+        if self._session is None:
+            import requests
+
+            self._session = requests.Session()
+        return self._session
+
+    def solve(self, image: bytes) -> tuple[str, float]:
+        if not self.base_url:
+            raise ConfigurationError("로컬 LLM 서버 주소(Base URL)를 입력하세요.")
+        if not self.model:
+            raise ConfigurationError("로컬 LLM 모델 이름을 입력하세요.")
+        data_url = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": LOCAL_LLM_PROMPT},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                    ],
+                }
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        try:
+            response = self._get_session().post(
+                self.endpoint, json=payload, headers=headers, timeout=self.timeout
+            )
+        except OSError as exc:  # requests.ConnectionError is an OSError
+            raise ConfigurationError(
+                f"로컬 LLM 서버에 연결할 수 없습니다: {self.endpoint} "
+                f"({type(exc).__name__}). 서버가 실행 중인지 확인하세요."
+            ) from exc
+        status = int(getattr(response, "status_code", 0))
+        if status >= 400:
+            detail = _api_error_detail(response)
+            suffix = f" · {detail}" if detail else ""
+            if status in (400, 401, 403, 404):
+                lowered = detail.casefold()
+                hint = (
+                    " 이미지 입력을 지원하는 비전 모델인지 확인하세요."
+                    if "image" in lowered or "vision" in lowered or "modal" in lowered
+                    else " 모델 이름이 서버에 로드된 모델과 같은지 확인하세요."
+                    if status == 404 or "model" in lowered
+                    else ""
+                )
+                raise ConfigurationError(
+                    f"로컬 LLM 서버가 모델 {self.model} 요청을 거부했습니다 "
+                    f"({status}){suffix}.{hint}"
+                )
+            raise RuntimeError(f"로컬 LLM 요청 실패: HTTP {status}{suffix}")
+        try:
+            body = response.json()
+            message = body["choices"][0]["message"]
+            content = message.get("content")
+            if isinstance(content, list):
+                content = "".join(
+                    str(part.get("text", "")) for part in content if isinstance(part, dict)
+                )
+            text = str(content or "")
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"로컬 LLM 응답 형식이 올바르지 않습니다: {type(exc).__name__}"
+            ) from exc
+        answer = extract_captcha_answer(text)
         return answer, 1.0 if answer else 0.0
 
 
@@ -335,7 +426,7 @@ class AppleSerialChecker:
         timeout: float = 10.0,
         captcha_attempts: int = 6,
         captcha_delay: float = 3.0,
-        min_ocr_confidence: float = 0.25,
+        min_solver_confidence: float = 0.25,
         locale: str = "en_US",
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -346,16 +437,16 @@ class AppleSerialChecker:
                 import requests
             except ImportError as exc:
                 raise ConfigurationError(
-                    "requests가 필요합니다. `python -m pip install -e .[ocr]`를 실행하세요."
+                    "requests가 필요합니다. `python -m pip install -e .`를 실행하세요."
                 ) from exc
             session = requests.Session()
         self.session = session
-        self.solver = solver or EasyOcrSolver()
+        self.solver = solver or ManualCaptchaSolver()
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.captcha_attempts = captcha_attempts
         self.captcha_delay = captcha_delay
-        self.min_ocr_confidence = min_ocr_confidence
+        self.min_solver_confidence = min_solver_confidence
         self.locale = locale
         self.sleep = sleep
 
@@ -492,13 +583,13 @@ class AppleSerialChecker:
                 answer, confidence = self.solver.solve(image)
             except ConfigurationError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - third-party OCR boundary
+            except Exception as exc:  # noqa: BLE001 - third-party solver boundary
                 return CheckResult(
                     SerialStatus.SERVICE_ERROR,
-                    f"CAPTCHA OCR 실패: {type(exc).__name__}",
+                    f"CAPTCHA 자동 인식 실패: {type(exc).__name__}",
                     True,
                 )
-            if not 4 <= len(answer) <= 12 or confidence < self.min_ocr_confidence:
+            if not 4 <= len(answer) <= 12 or confidence < self.min_solver_confidence:
                 self._wait_for_next_captcha(attempt)
                 continue
             try:

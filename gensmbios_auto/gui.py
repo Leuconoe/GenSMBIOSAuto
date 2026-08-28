@@ -20,7 +20,14 @@ from tkinter import ttk
 
 from PIL import Image, ImageTk, UnidentifiedImageError
 
-from .checker import AppleSerialChecker
+from .checker import (
+    DEFAULT_LOCAL_LLM_MODEL,
+    LOCAL_LLM_API_KEY_ENV,
+    LOCAL_LLM_PRESETS,
+    AppleSerialChecker,
+    CaptchaSolver,
+    OpenAICompatibleCaptchaSolver,
+)
 from .cli import render_human
 from .generator import MacSerialGenerator
 from .models import (
@@ -56,6 +63,14 @@ CAPTCHA_MAX_SOURCE_SIZE = (4096, 4096)
 CAPTCHA_DISPLAY_SIZE = (560, 300)
 CAPTCHA_MIN_DISPLAY_WIDTH = 280
 CAPTCHA_SURFACE_MIN_HEIGHT = 470
+CAPTCHA_MODES = {
+    "manual": "수동 입력",
+    "local-llm": "로컬 LLM (Ollama · LM Studio · Unsloth)",
+}
+CAPTCHA_MODE_BY_LABEL = {label: mode for mode, label in CAPTCHA_MODES.items()}
+LLM_PRESET_LABELS = {key: label for key, (label, _url) in LOCAL_LLM_PRESETS.items()}
+LLM_PRESET_BY_LABEL = {label: key for key, label in LLM_PRESET_LABELS.items()}
+AUTO_CAPTCHA_MIN_CONFIDENCE = 0.25
 
 
 class GuiCancelled(ConfigurationError):
@@ -72,6 +87,11 @@ class GuiSettings:
     retry_delay: float
     captcha_delay: float
     timeout: float
+    captcha_mode: str = "manual"
+    llm_url: str = ""
+    llm_model: str = DEFAULT_LOCAL_LLM_MODEL
+    llm_api_key: str = ""
+    skip_on_captcha_failure: bool = False
 
     @classmethod
     def parse(
@@ -85,10 +105,29 @@ class GuiSettings:
         retry_delay: str,
         captcha_delay: str,
         timeout: str,
+        captcha_mode: str = "manual",
+        llm_url: str = "",
+        llm_model: str = DEFAULT_LOCAL_LLM_MODEL,
+        llm_api_key: str = "",
+        skip_on_captcha_failure: bool = False,
     ) -> GuiSettings:
         normalized_model = model.strip()
         if not normalized_model:
             raise ValueError("SMBIOS 모델을 입력하세요.")
+        normalized_mode = CAPTCHA_MODE_BY_LABEL.get(captcha_mode, captcha_mode).strip()
+        if normalized_mode not in CAPTCHA_MODES:
+            raise ValueError("CAPTCHA 해결 방식을 선택하세요.")
+        normalized_url = llm_url.strip().rstrip("/")
+        normalized_llm_model = llm_model.strip()
+        if normalized_mode == "local-llm":
+            if not normalized_url:
+                raise ValueError(
+                    "로컬 LLM 서버 주소를 입력하세요 (예: http://localhost:11434/v1)."
+                )
+            if not normalized_url.startswith(("http://", "https://")):
+                raise ValueError("로컬 LLM 서버 주소는 http:// 또는 https://로 시작해야 합니다.")
+            if not normalized_llm_model:
+                raise ValueError("로컬 LLM 모델 이름을 입력하세요.")
         try:
             parsed_max = int(max_candidates)
             parsed_retries = int(checker_retries)
@@ -113,7 +152,20 @@ class GuiSettings:
             parsed_retry,
             parsed_captcha,
             parsed_timeout,
+            normalized_mode,
+            normalized_url,
+            normalized_llm_model or DEFAULT_LOCAL_LLM_MODEL,
+            llm_api_key.strip(),
+            bool(skip_on_captcha_failure) and normalized_mode != "manual",
         )
+
+    def build_auto_solver(self) -> CaptchaSolver | None:
+        """Return the automatic solver for this mode, or None for manual."""
+        if self.captcha_mode == "local-llm":
+            return OpenAICompatibleCaptchaSolver(
+                base_url=self.llm_url, model=self.llm_model, api_key=self.llm_api_key
+            )
+        return None
 
 
 @dataclass
@@ -125,17 +177,69 @@ class _PendingCaptcha:
 
 
 class CaptchaBridge:
-    """Hand a CAPTCHA from a worker to the GUI and wait for one answer."""
+    """Hand a CAPTCHA from a worker to the GUI and wait for one answer.
+
+    When ``auto_solver`` is given it is tried first (a local vision
+    model). A usable answer is reported through ``on_auto`` and returned
+    without blocking; otherwise the CAPTCHA falls back to the human workbench
+    and ``on_fallback`` receives the reason. With ``fallback_to_human=False``
+    a failed auto attempt is returned as an empty answer so the checker moves
+    on to the next CAPTCHA (and the workflow to the next serial) unattended.
+    """
 
     def __init__(
         self,
         present: Callable[[bytes, Callable[[str], None]], None],
+        *,
+        auto_solver: CaptchaSolver | None = None,
+        min_confidence: float = AUTO_CAPTCHA_MIN_CONFIDENCE,
+        on_auto: Callable[[bytes, str], None] | None = None,
+        on_fallback: Callable[[str], None] | None = None,
+        fallback_to_human: bool = True,
     ) -> None:
         self.present = present
+        self.fallback_to_human = fallback_to_human
+        self.auto_solver = auto_solver
+        self.min_confidence = min_confidence
+        self.on_auto = on_auto
+        self.on_fallback = on_fallback
         self._lock = threading.Lock()
         self._pending: _PendingCaptcha | None = None
+        self._cancelled = threading.Event()
+
+    def _try_auto(self, image: bytes) -> tuple[str, float] | None:
+        if self.auto_solver is None:
+            return None
+        try:
+            raw_answer, confidence = self.auto_solver.solve(image)
+        except ConfigurationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - third-party solver boundary
+            reason = f"자동 인식 실패 ({type(exc).__name__}: {exc})"
+        else:
+            answer = normalize_captcha_answer(raw_answer)
+            if 4 <= len(answer) <= 12 and confidence >= self.min_confidence:
+                if self.on_auto is not None:
+                    self.on_auto(image, answer)
+                return answer, float(confidence)
+            reason = (
+                "자동 인식 결과를 신뢰할 수 없습니다 "
+                f"(답 {answer or '없음'}, 신뢰도 {confidence:.2f})"
+            )
+        if self.on_fallback is not None:
+            self.on_fallback(reason)
+        return None
 
     def solve(self, image: bytes) -> tuple[str, float]:
+        if self._cancelled.is_set():
+            raise GuiCancelled("사용자가 작업을 중단했습니다.")
+        auto = self._try_auto(image)
+        if self._cancelled.is_set():
+            raise GuiCancelled("사용자가 작업을 중단했습니다.")
+        if auto is not None:
+            return auto
+        if self.auto_solver is not None and not self.fallback_to_human:
+            return "", 0.0
         pending = _PendingCaptcha(threading.Event())
         with self._lock:
             if self._pending is not None:
@@ -164,6 +268,7 @@ class CaptchaBridge:
                     self._pending = None
 
     def cancel(self) -> None:
+        self._cancelled.set()
         with self._lock:
             if self._pending is not None:
                 self._pending.cancelled = True
@@ -275,8 +380,8 @@ class GenSmbiosAutoApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("GenSMBIOS Auto")
-        self.root.geometry("1040x920")
-        self.root.minsize(860, 820)
+        self.root.geometry("1060x940")
+        self.root.minsize(880, 720)
         self.root.configure(background=COLORS["paper"])
 
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
@@ -285,6 +390,7 @@ class GenSmbiosAutoApp:
         self._bridge: CaptchaBridge | None = None
         self._captcha_submit: Callable[[str], None] | None = None
         self._captcha_photo: ImageTk.PhotoImage | None = None
+        self._captcha_fallback_reason: str | None = None
         self._normalizing_captcha = False
         self._seen_serials: set[str] = set()
         self._result_text = ""
@@ -375,6 +481,14 @@ class GenSmbiosAutoApp:
         self.retry_delay_var = tk.StringVar(value="5")
         self.captcha_delay_var = tk.StringVar(value="3")
         self.timeout_var = tk.StringVar(value="10")
+        self.captcha_mode_var = tk.StringVar(value=CAPTCHA_MODES["manual"])
+        self.skip_on_failure_var = tk.BooleanVar(value=False)
+        self.llm_preset_var = tk.StringVar(value=LLM_PRESET_LABELS["ollama"])
+        self.llm_url_var = tk.StringVar(value=LOCAL_LLM_PRESETS["ollama"][1])
+        self.llm_model_var = tk.StringVar(value=DEFAULT_LOCAL_LLM_MODEL)
+        self.llm_api_key_var = tk.StringVar(
+            value=os.environ.get(LOCAL_LLM_API_KEY_ENV, "")
+        )
         self.captcha_answer_var = tk.StringVar()
         self.captcha_answer_var.trace_add("write", self._normalize_captcha_entry)
         self.status_var = tk.StringVar(value="대기 중 · safe-unused는 구매일 미확정만 수락")
@@ -417,10 +531,32 @@ class GenSmbiosAutoApp:
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
 
-        settings = ttk.LabelFrame(body, text="실행 설정", padding=12)
+        settings = ttk.LabelFrame(body, text="실행 설정", padding=(8, 8, 0, 8))
         settings.grid(row=0, column=0, sticky="nsw", padx=(0, 16))
-        settings.columnconfigure(0, weight=1)
-        self._build_settings(settings)
+        settings.rowconfigure(0, weight=1)
+        self.settings_canvas = tk.Canvas(
+            settings, highlightthickness=0, borderwidth=0, background=COLORS["paper"]
+        )
+        self.settings_canvas.grid(row=0, column=0, sticky="ns")
+        settings_scroll = ttk.Scrollbar(
+            settings, orient="vertical", command=self.settings_canvas.yview
+        )
+        settings_scroll.grid(row=0, column=1, sticky="ns")
+        self.settings_canvas.configure(yscrollcommand=settings_scroll.set)
+        settings_inner = ttk.Frame(self.settings_canvas, padding=(4, 2, 10, 6))
+        settings_inner.columnconfigure(0, weight=1)
+        self.settings_canvas.create_window((0, 0), window=settings_inner, anchor="nw")
+        settings_inner.bind("<Configure>", self._on_settings_resize)
+        self.settings_canvas.bind(
+            "<Enter>",
+            lambda _event: self.settings_canvas.bind_all(
+                "<MouseWheel>", self._scroll_settings
+            ),
+        )
+        self.settings_canvas.bind(
+            "<Leave>", lambda _event: self.settings_canvas.unbind_all("<MouseWheel>")
+        )
+        self._build_settings(settings_inner)
 
         workbench = ttk.Frame(body, style="Surface.TFrame", padding=18)
         workbench.grid(row=0, column=1, sticky="nsew")
@@ -449,6 +585,24 @@ class GenSmbiosAutoApp:
             wrap="word",
         )
         self.log_text.grid(row=1, column=0, sticky="ew")
+
+    def _on_settings_resize(self, _event: object = None) -> None:
+        """Keep the settings canvas as wide as its content and scrollable."""
+        canvas = self.settings_canvas
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        width = canvas.bbox("all")[2] if canvas.bbox("all") else 0
+        if width and int(canvas.cget("width")) != width:
+            canvas.configure(width=width)
+
+    def _scroll_settings(self, event: tk.Event) -> None:
+        if self._closed:
+            return
+        canvas = self.settings_canvas
+        _first, last = canvas.yview()
+        _top, _left, _right, bottom = canvas.bbox("all") or (0, 0, 0, 0)
+        if bottom <= canvas.winfo_height() and last >= 1.0:
+            return
+        canvas.yview_scroll(int(-event.delta / 120), "units")
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         ttk.Label(parent, text="SMBIOS 모델", style="Panel.TLabel").grid(
@@ -514,6 +668,107 @@ class GenSmbiosAutoApp:
             )
             self._settings_widgets.append(entry)
 
+        solver_frame = ttk.LabelFrame(parent, text="CAPTCHA 해결", padding=6)
+        solver_frame.grid(row=6, column=0, sticky="ew", pady=(12, 0))
+        solver_frame.columnconfigure(0, weight=1)
+        self.captcha_mode_combo = ttk.Combobox(
+            solver_frame,
+            textvariable=self.captcha_mode_var,
+            values=tuple(CAPTCHA_MODES.values()),
+            state="readonly",
+            width=25,
+        )
+        self.captcha_mode_combo.grid(row=0, column=0, sticky="ew")
+        self.captcha_mode_combo.bind(
+            "<<ComboboxSelected>>", lambda _event: self._sync_llm_fields()
+        )
+        self._settings_widgets.append(self.captcha_mode_combo)
+        self.skip_on_failure_check = ttk.Checkbutton(
+            solver_frame,
+            text="인식 실패 시 수동 입력 대신 다음 시리얼로 넘김",
+            variable=self.skip_on_failure_var,
+        )
+        self.skip_on_failure_check.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self._settings_widgets.append(self.skip_on_failure_check)
+        ttk.Label(
+            solver_frame,
+            text=(
+                "꺼져 있으면 자동 인식 실패 시 수동 입력으로 넘어갑니다. "
+                "켜면 CAPTCHA 6회 실패 후 해당 시리얼을 버리고 새 후보를 만듭니다."
+            ),
+            style="Muted.Panel.TLabel",
+            wraplength=210,
+        ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+
+        ttk.Label(solver_frame, text="로컬 LLM 서버", style="Panel.TLabel").grid(
+            row=3, column=0, sticky="w", pady=(10, 4)
+        )
+        self.llm_preset_combo = ttk.Combobox(
+            solver_frame,
+            textvariable=self.llm_preset_var,
+            values=tuple(LLM_PRESET_LABELS.values()),
+            state="readonly",
+            width=25,
+        )
+        self.llm_preset_combo.grid(row=4, column=0, sticky="ew")
+        self.llm_preset_combo.bind(
+            "<<ComboboxSelected>>", lambda _event: self._apply_llm_preset()
+        )
+        self._settings_widgets.append(self.llm_preset_combo)
+        ttk.Label(solver_frame, text="Base URL", style="Panel.TLabel").grid(
+            row=5, column=0, sticky="w", pady=(8, 4)
+        )
+        self.llm_url_entry = ttk.Entry(solver_frame, textvariable=self.llm_url_var, width=27)
+        self.llm_url_entry.grid(row=6, column=0, sticky="ew")
+        self._settings_widgets.append(self.llm_url_entry)
+        ttk.Label(solver_frame, text="비전 모델", style="Panel.TLabel").grid(
+            row=7, column=0, sticky="w", pady=(8, 4)
+        )
+        self.llm_model_entry = ttk.Entry(
+            solver_frame, textvariable=self.llm_model_var, width=27
+        )
+        self.llm_model_entry.grid(row=8, column=0, sticky="ew")
+        self._settings_widgets.append(self.llm_model_entry)
+        ttk.Label(solver_frame, text="API 키 (선택)", style="Panel.TLabel").grid(
+            row=9, column=0, sticky="w", pady=(8, 4)
+        )
+        self.llm_api_key_entry = ttk.Entry(
+            solver_frame, textvariable=self.llm_api_key_var, show="\u2022", width=27
+        )
+        self.llm_api_key_entry.grid(row=10, column=0, sticky="ew")
+        self._settings_widgets.append(self.llm_api_key_entry)
+        ttk.Label(
+            solver_frame,
+            text=(
+                "OpenAI 호환 /chat/completions 엔드포인트를 사용합니다. "
+                "주소가 앱에 표시된 서버 주소와 다르면 Base URL을 고쳐 주세요."
+            ),
+            style="Muted.Panel.TLabel",
+            wraplength=210,
+        ).grid(row=11, column=0, sticky="w", pady=(5, 0))
+        self._sync_llm_fields()
+
+    def _apply_llm_preset(self) -> None:
+        key = LLM_PRESET_BY_LABEL.get(self.llm_preset_var.get(), "custom")
+        _label, url = LOCAL_LLM_PRESETS[key]
+        if url:
+            self.llm_url_var.set(url)
+        self.llm_url_entry.focus_set()
+
+    def _sync_llm_fields(self) -> None:
+        if not hasattr(self, "llm_url_entry"):
+            return
+        mode = CAPTCHA_MODE_BY_LABEL.get(self.captcha_mode_var.get(), "manual")
+        enabled = mode == "local-llm"
+        if enabled and not self.llm_url_var.get().strip():
+            key = LLM_PRESET_BY_LABEL.get(self.llm_preset_var.get(), "ollama")
+            self.llm_url_var.set(LOCAL_LLM_PRESETS[key][1] or LOCAL_LLM_PRESETS["ollama"][1])
+        self.skip_on_failure_check.configure(
+            state="normal" if mode != "manual" else "disabled"
+        )
+        self.llm_preset_combo.configure(state="readonly" if enabled else "disabled")
+        for entry in (self.llm_url_entry, self.llm_model_entry, self.llm_api_key_entry):
+            entry.configure(state="normal" if enabled else "disabled")
     def _build_workbench(self, parent: ttk.Frame) -> None:
         ttk.Label(parent, text="CAPTCHA 작업대", style="PanelTitle.TLabel").grid(
             row=0, column=0, sticky="w"
@@ -594,6 +849,11 @@ class GenSmbiosAutoApp:
             retry_delay=self.retry_delay_var.get(),
             captcha_delay=self.captcha_delay_var.get(),
             timeout=self.timeout_var.get(),
+            captcha_mode=self.captcha_mode_var.get(),
+            llm_url=self.llm_url_var.get(),
+            llm_model=self.llm_model_var.get(),
+            llm_api_key=self.llm_api_key_var.get(),
+            skip_on_captcha_failure=self.skip_on_failure_var.get(),
         )
 
     def _start(self) -> None:
@@ -603,13 +863,32 @@ class GenSmbiosAutoApp:
             self._set_status(f"입력 오류 · {exc}", error=True)
             return
         self._stop_event = threading.Event()
-        self._bridge = CaptchaBridge(self._present_captcha)
+        self._bridge = CaptchaBridge(
+            self._present_captcha,
+            auto_solver=settings.build_auto_solver(),
+            on_auto=self._present_auto_captcha,
+            on_fallback=self._note_captcha_fallback,
+            fallback_to_human=not settings.skip_on_captcha_failure,
+        )
         self._seen_serials.clear()
         self._clear_result()
         self._clear_captcha()
         self._append_log(
             f"{settings.model} · {settings.policy.value} 정책으로 검사를 시작합니다."
         )
+        if settings.captcha_mode != "manual":
+            detail = (
+                f" · {settings.llm_url} · 모델 {settings.llm_model}"
+                if settings.captcha_mode == "local-llm"
+                else ""
+            )
+            self._append_log(
+                f"CAPTCHA 자동 인식: {CAPTCHA_MODES[settings.captcha_mode]}{detail}"
+            )
+            if settings.skip_on_captcha_failure:
+                self._append_log(
+                    "인식 실패 시 수동 입력 없이 다음 시리얼로 넘어갑니다."
+                )
         self._set_running(True)
         self._set_status("실행 중 · 후보를 생성하고 있습니다.")
         threading.Thread(
@@ -635,6 +914,7 @@ class GenSmbiosAutoApp:
                 policy=settings.policy,
                 max_candidates=settings.max_candidates,
                 checker_retries=settings.checker_retries,
+                skip_on_captcha_failure=settings.skip_on_captcha_failure,
                 candidate_delay=settings.candidate_delay,
                 retry_delay=settings.retry_delay,
                 sleep=self._interruptible_sleep,
@@ -682,23 +962,59 @@ class GenSmbiosAutoApp:
     ) -> None:
         self._post_ui(lambda: self._show_captcha(image, submit))
 
-    def _show_captcha(self, image: bytes, submit: Callable[[str], None]) -> None:
+    def _present_auto_captcha(self, image: bytes, answer: str) -> None:
+        self._post_ui(lambda: self._show_auto_captcha(image, answer))
+
+    def _note_captcha_fallback(self, reason: str) -> None:
+        def apply() -> None:
+            self._captcha_fallback_reason = reason
+            if self._bridge is not None and not self._bridge.fallback_to_human:
+                self._append_log(f"{reason} · 다음 CAPTCHA를 요청합니다.")
+            else:
+                self._append_log(f"{reason} · 수동 입력으로 전환합니다.")
+
+        self._post_ui(apply)
+
+    def _render_captcha_image(self, image: bytes) -> bool:
         try:
             prepared = prepare_captcha_image(image)
             photo = ImageTk.PhotoImage(prepared, master=self.root)
         except (ValueError, tk.TclError) as exc:
             if self._bridge is not None:
                 self._bridge.fail(f"CAPTCHA 이미지를 표시하지 못했습니다: {exc}")
-            return
+            return False
         self._captcha_photo = photo
-        self._captcha_submit = submit
         self.captcha_image.configure(image=photo, text="")
+        return True
+
+    def _show_auto_captcha(self, image: bytes, answer: str) -> None:
+        self._captcha_submit = None
+        if not self._render_captcha_image(image):
+            return
+        self.captcha_entry.configure(state="normal")
+        self.captcha_answer_var.set(answer)
+        self.captcha_entry.configure(state="disabled")
+        self.captcha_button.configure(state="disabled")
+        self.captcha_helper_var.set(
+            f"자동 인식 답 {answer} · Apple 응답을 확인하고 있습니다."
+        )
+        self._set_status("실행 중 · CAPTCHA를 자동으로 인식했습니다.")
+        self._append_log(f"CAPTCHA 자동 인식: {answer}")
+
+    def _show_captcha(self, image: bytes, submit: Callable[[str], None]) -> None:
+        if not self._render_captcha_image(image):
+            return
+        self._captcha_submit = submit
         self.captcha_entry.configure(state="normal")
         self.captcha_button.configure(state="normal")
         self.captcha_answer_var.set("")
-        self.captcha_helper_var.set(
-            "영문·숫자만 입력됩니다. 영문은 자동으로 대문자로 바뀝니다."
-        )
+        reason, self._captcha_fallback_reason = self._captcha_fallback_reason, None
+        if reason:
+            self.captcha_helper_var.set(f"{reason} · 직접 입력하세요.")
+        else:
+            self.captcha_helper_var.set(
+                "영문·숫자만 입력됩니다. 영문은 자동으로 대문자로 바뀝니다."
+            )
         self._set_status("사람 확인 필요 · CAPTCHA 답을 입력하세요.")
         self.root.lift()
         self.captcha_entry.focus_set()
@@ -791,6 +1107,7 @@ class GenSmbiosAutoApp:
         if not running:
             self.captcha_entry.configure(state="disabled")
             self.captcha_button.configure(state="disabled")
+            self._sync_llm_fields()
         self.copy_button.configure(state="normal" if has_result else "disabled")
 
     def _set_status(
@@ -803,6 +1120,7 @@ class GenSmbiosAutoApp:
     def _clear_captcha(self) -> None:
         self._captcha_submit = None
         self._captcha_photo = None
+        self._captcha_fallback_reason = None
         if hasattr(self, "captcha_image"):
             self.captcha_image.configure(image="", text="CAPTCHA 대기 중")
             self.captcha_entry.configure(state="disabled")

@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import TextIO
 
 from . import __version__
-from .checker import AppleSerialChecker, ManualCaptchaSolver
+from .checker import (
+    DEFAULT_LOCAL_LLM_MODEL,
+    DEFAULT_LOCAL_LLM_URL,
+    LOCAL_LLM_API_KEY_ENV,
+    AppleSerialChecker,
+    ManualCaptchaSolver,
+    OpenAICompatibleCaptchaSolver,
+)
 from .generator import MacSerialGenerator
 from .models import (
     AcceptancePolicy,
@@ -103,15 +110,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--captcha-mode",
-        choices=("manual", "easyocr"),
+        choices=("manual", "local-llm"),
         default="manual",
         help="CAPTCHA 해결 방식 (기본: manual)",
+    )
+    parser.add_argument(
+        "--llm-url",
+        default=DEFAULT_LOCAL_LLM_URL,
+        help=(
+            "local-llm 모드의 OpenAI 호환 Base URL "
+            f"(기본: {DEFAULT_LOCAL_LLM_URL}; LM Studio는 http://localhost:1234/v1)"
+        ),
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=DEFAULT_LOCAL_LLM_MODEL,
+        help=f"local-llm 모드의 비전 모델 이름 (기본: {DEFAULT_LOCAL_LLM_MODEL})",
+    )
+    parser.add_argument(
+        "--llm-api-key",
+        default=None,
+        help=f"local-llm 서버 API 키 (선택, 기본: {LOCAL_LLM_API_KEY_ENV} 환경 변수)",
+    )
+    parser.add_argument(
+        "--skip-on-captcha-failure",
+        action="store_true",
+        help="CAPTCHA를 6회 안에 풀지 못한 후보는 재시도 없이 버리고 다음 후보로 넘어감",
     )
     parser.add_argument(
         "--timeout", type=positive_float, default=10.0, help="Apple HTTP timeout 초"
     )
     parser.add_argument(
-        "--ocr-confidence", type=confidence, default=0.25, help="최소 OCR 신뢰도 0..1"
+        "--solver-confidence",
+        type=confidence,
+        default=0.25,
+        help="자동 인식 답을 제출할 최소 신뢰도 0..1 (local-llm)",
     )
     parser.add_argument("--json", action="store_true", help="최종 결과를 JSON으로 출력")
     parser.add_argument("--quiet", action="store_true", help="진행 로그 숨김")
@@ -144,6 +177,24 @@ def render_human(result: WorkflowResult) -> str:
     )
 
 
+def build_solver(
+    mode: str,
+    *,
+    stderr: TextIO = sys.stderr,
+    llm_url: str | None = None,
+    llm_model: str | None = None,
+    llm_api_key: str | None = None,
+):
+    """Map a --captcha-mode value to a solver instance."""
+    if mode == "manual":
+        return ManualCaptchaSolver(output=stderr)
+    if mode == "local-llm":
+        return OpenAICompatibleCaptchaSolver(
+            base_url=llm_url, model=llm_model, api_key=llm_api_key
+        )
+    raise ValueError(f"알 수 없는 CAPTCHA 모드: {mode}")
+
+
 def run(
     argv: Sequence[str] | None = None,
     *,
@@ -156,16 +207,18 @@ def run(
             macserial=args.macserial,
             extra_args=args.macserial_arg,
         )
-        solver = (
-            ManualCaptchaSolver(output=stderr)
-            if args.captcha_mode == "manual"
-            else None
+        solver = build_solver(
+            args.captcha_mode,
+            stderr=stderr,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+            llm_api_key=args.llm_api_key,
         )
         checker = AppleSerialChecker(
             solver=solver,
             timeout=args.timeout,
             captcha_delay=args.captcha_delay,
-            min_ocr_confidence=args.ocr_confidence,
+            min_solver_confidence=args.solver_confidence,
         )
 
         def report(event: AttemptEvent) -> None:
@@ -184,6 +237,7 @@ def run(
             policy=AcceptancePolicy(args.policy),
             max_candidates=args.max_candidates,
             checker_retries=args.checker_retries,
+            skip_on_captcha_failure=args.skip_on_captcha_failure,
             candidate_delay=args.candidate_delay,
             retry_delay=args.retry_delay,
             on_attempt=report,

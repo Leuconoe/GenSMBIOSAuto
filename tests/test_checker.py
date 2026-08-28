@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 
 from gensmbios_auto.checker import (
     AppleSerialChecker,
-    EasyOcrSolver,
     ManualCaptchaSolver,
+    OpenAICompatibleCaptchaSolver,
+    extract_captcha_answer,
     classify_coverage_response,
     classify_validation_payload,
 )
@@ -133,53 +134,6 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(unknown.status, SerialStatus.UNKNOWN)
 
 
-class EasyOcrSolverTests(unittest.TestCase):
-    def test_lazy_reader_normalizes_highest_confidence_result(self):
-        reader = types.SimpleNamespace(
-            readtext=lambda path, **kwargs: [
-                (None, "low", 0.1),
-                (None, "a-b 12", 0.9),
-            ]
-        )
-        reader_factory = Mock(return_value=reader)
-        module = types.SimpleNamespace(Reader=reader_factory)
-        with patch.dict(sys.modules, {"easyocr": module}):
-            answer, confidence = EasyOcrSolver().solve(b"fake png")
-        self.assertEqual(answer, "ab12")
-        self.assertEqual(confidence, 0.9)
-        reader_factory.assert_called_once_with(
-            ["en"], gpu=False, verbose=False, quantize=False
-        )
-
-    def test_pin_memory_warning_is_scoped_out(self):
-        def readtext(path, **kwargs):
-            warnings.warn(
-                "'pin_memory' argument is set as true but no accelerator is found, "
-                "then device pinned memory won't be used.",
-                UserWarning,
-            )
-            return [(None, "AB12", 0.9)]
-
-        solver = EasyOcrSolver()
-        solver._reader = types.SimpleNamespace(readtext=readtext)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            self.assertEqual(solver.solve(b"fake png"), ("AB12", 0.9))
-        self.assertEqual(caught, [])
-
-    def test_missing_easyocr_has_actionable_error(self):
-        with (
-            patch.dict(sys.modules, {"easyocr": None}),
-            self.assertRaises(ConfigurationError),
-        ):
-            EasyOcrSolver().solve(b"fake png")
-
-    def test_empty_ocr_result_is_not_accepted(self):
-        solver = EasyOcrSolver()
-        solver._reader = types.SimpleNamespace(readtext=lambda path, **kwargs: [])
-        self.assertEqual(solver.solve(b"fake png"), ("", 0.0))
-
-
 class CheckerContractTests(unittest.TestCase):
     def test_complete_request_flow_and_payload(self):
         session = FakeSession(
@@ -212,7 +166,7 @@ class CheckerContractTests(unittest.TestCase):
             "en-US,en;q=0.9",
         )
 
-    def test_retries_bad_ocr_and_rejected_captcha(self):
+    def test_retries_bad_answer_and_rejected_captcha(self):
         sleeps = []
         session = FakeSession(
             gets=[
@@ -317,7 +271,7 @@ class CheckerContractTests(unittest.TestCase):
         self.assertEqual(forbidden.status, SerialStatus.SERVICE_ERROR)
         self.assertTrue(forbidden.retryable)
 
-    def test_ocr_and_post_exceptions_are_retryable(self):
+    def test_solver_and_post_exceptions_are_retryable(self):
         ocr_failure = AppleSerialChecker(
             session=FakeSession(
                 [
@@ -370,6 +324,101 @@ class ManualCaptchaSolverTests(unittest.TestCase):
         )
         with self.assertRaises(ConfigurationError):
             solver.solve(b"png")
+
+
+class PostSession:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        value = self.responses.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def completion(text, *, status=200):
+    return FakeResponse(
+        status=status,
+        payload={"choices": [{"message": {"role": "assistant", "content": text}}]},
+    )
+
+
+class ExtractCaptchaAnswerTests(unittest.TestCase):
+    def test_strips_wrapping_and_think_blocks(self):
+        self.assertEqual(extract_captcha_answer(" `aB3k9Z` \n"), "aB3k9Z")
+        self.assertEqual(
+            extract_captcha_answer("<think>looks like six chars</think>\nX7PQ2M"),
+            "X7PQ2M",
+        )
+
+    def test_accepts_only_explicit_trailer_from_chatty_reply(self):
+        self.assertEqual(extract_captcha_answer("The text is: 4HJK9P."), "4HJK9P")
+        self.assertEqual(extract_captcha_answer("I cannot read it."), "")
+        self.assertEqual(extract_captcha_answer("abc"), "")
+
+
+class OpenAICompatibleCaptchaSolverTests(unittest.TestCase):
+    def test_posts_to_chat_completions_with_data_url(self):
+        session = PostSession(completion("  hK7pQ2 "))
+        solver = OpenAICompatibleCaptchaSolver(
+            base_url="http://localhost:1234/v1/", model="qwen", api_key="", session=session
+        )
+        self.assertEqual(solver.solve(b"png-bytes"), ("hK7pQ2", 1.0))
+        url, kwargs = session.calls[0]
+        self.assertEqual(url, "http://localhost:1234/v1/chat/completions")
+        self.assertNotIn("Authorization", kwargs["headers"])
+        body = kwargs["json"]
+        self.assertEqual(body["model"], "qwen")
+        image_part = body["messages"][0]["content"][1]
+        self.assertEqual(
+            image_part["image_url"]["url"],
+            "data:image/png;base64," + base64.b64encode(b"png-bytes").decode(),
+        )
+
+    def test_api_key_from_argument_or_environment(self):
+        with patch.dict("os.environ", {"LOCAL_LLM_API_KEY": "env-key"}):
+            session = PostSession(completion("AB12CD"))
+            OpenAICompatibleCaptchaSolver(session=session).solve(b"png")
+        self.assertEqual(session.calls[0][1]["headers"]["Authorization"], "Bearer env-key")
+
+    def test_connection_error_and_client_errors_are_configuration_errors(self):
+        session = PostSession(ConnectionRefusedError("refused"))
+        with self.assertRaises(ConfigurationError) as ctx:
+            OpenAICompatibleCaptchaSolver(session=session).solve(b"png")
+        self.assertIn("연결할 수 없습니다", str(ctx.exception))
+        session = PostSession(
+            FakeResponse(status=404, payload={"error": {"message": "model 'x' not found"}})
+        )
+        with self.assertRaises(ConfigurationError) as ctx:
+            OpenAICompatibleCaptchaSolver(model="x", session=session).solve(b"png")
+        self.assertIn("not found", str(ctx.exception))
+        self.assertIn("모델 이름", str(ctx.exception))
+        session = PostSession(
+            FakeResponse(status=400, payload={"error": "this model does not support images"})
+        )
+        with self.assertRaises(ConfigurationError) as ctx:
+            OpenAICompatibleCaptchaSolver(session=session).solve(b"png")
+        self.assertIn("비전 모델", str(ctx.exception))
+
+    def test_server_error_malformed_body_and_refusal(self):
+        session = PostSession(
+            completion("", status=500),
+            FakeResponse(payload={"unexpected": True}),
+            completion("Sorry, I can't help with that."),
+        )
+        solver = OpenAICompatibleCaptchaSolver(session=session)
+        with self.assertRaises(RuntimeError):
+            solver.solve(b"png")
+        with self.assertRaises(RuntimeError):
+            solver.solve(b"png")
+        self.assertEqual(solver.solve(b"png"), ("", 0.0))
+
+    def test_empty_configuration_is_rejected(self):
+        with self.assertRaises(ConfigurationError):
+            OpenAICompatibleCaptchaSolver(base_url=" ", session=PostSession()).solve(b"png")
 
 
 if __name__ == "__main__":

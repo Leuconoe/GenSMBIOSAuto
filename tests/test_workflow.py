@@ -52,6 +52,43 @@ class WorkflowTests(unittest.TestCase):
                 checker_retries=-1,
             )
 
+    def test_skip_on_captcha_failure_moves_to_next_candidate(self):
+        generator = QueueGenerator(record("SERIAL1"), record("SERIAL2"))
+        checker = QueueChecker(
+            CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True),
+            CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
+        )
+        sleeps = []
+        result = find_acceptable_serial(
+            generator=generator,
+            checker=checker,
+            model="iMac19,1",
+            checker_retries=3,
+            candidate_delay=5.0,
+            sleep=sleeps.append,
+            skip_on_captcha_failure=True,
+        )
+        self.assertEqual(result.smbios.system_serial, "SERIAL2")
+        self.assertEqual(result.candidate_attempts, 2)
+        self.assertEqual(checker.serials, ["SERIAL1", "SERIAL2"])
+        # only the candidate delay, no same-candidate backoff
+        self.assertEqual(sleeps, [5.0])
+
+    def test_skip_flag_does_not_affect_other_retryable_states(self):
+        generator = QueueGenerator(record("SERIAL1"))
+        checker = QueueChecker(
+            CheckResult(SerialStatus.RATE_LIMITED, "limit", True),
+            CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
+        )
+        result = find_acceptable_serial(
+            generator=generator,
+            checker=checker,
+            model="iMac19,1",
+            sleep=lambda _s: None,
+            skip_on_captcha_failure=True,
+        )
+        self.assertEqual(result.check_attempts, 2)
+
     def test_rejected_candidate_generates_next_until_accepted(self):
         generator = QueueGenerator(record("SERIAL1"), record("SERIAL2"))
         checker = QueueChecker(

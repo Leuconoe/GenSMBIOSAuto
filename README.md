@@ -43,15 +43,53 @@ python -m gensmbios_auto iMac19,1
 터미널에 직접 입력하세요. 임시 이미지는 입력 직후 삭제되며 외부 AI 서비스로 전송되지
 않습니다.
 
-기존 로컬 EasyOCR를 명시적으로 사용하려면 추가 의존성을 설치하고 모드를 지정합니다.
+### CAPTCHA 자동 인식 (GUI · CLI 공통)
+
+모든 자동 인식은 **로컬에서만** 동작하며 이미지를 외부 서비스로 보내지 않습니다.
+자동 인식이 실패하거나 신뢰도가 낮으면 GUI는 이유를 로그에 남기고 수동 입력으로
+전환하고, CLI는 다음 CAPTCHA를 다시 요청합니다(최대 6회).
+
+| 모드 | 설명 |
+|---|---|
+| `manual` (기본) | 사람이 이미지를 보고 직접 입력 |
+| `local-llm` | Ollama · LM Studio · Unsloth Studio 등 OpenAI 호환 로컬 비전 모델 |
+
+> 범용 OCR(EasyOCR)과 CAPTCHA 특화 OCR(ddddocr)은 합성 CAPTCHA 기준 전체 일치율이
+> 각각 17%, 45%에 그쳐 제거했습니다. 로컬 OCR을 원하면 이전 커밋 이력을 참고하세요.
+
+#### 로컬 LLM (Ollama · LM Studio · Unsloth Studio)
+
+`POST {Base URL}/chat/completions` 형태의 OpenAI 호환 API를 쓰는 서버라면 모두 사용할
+수 있습니다. **이미지 입력을 지원하는 비전 모델**을 서버에 먼저 내려받아 두세요.
+
+| 서버 | Base URL | 비전 모델 예 |
+|---|---|---|
+| Ollama | `http://localhost:11434/v1` | `qwen2.5vl`, `llama3.2-vision`, `gemma3`, `minicpm-v` |
+| LM Studio | `http://localhost:1234/v1` | 로드한 비전 모델의 식별자 (Developer 탭에 표시) |
+| Unsloth Studio | `http://127.0.0.1:8888/v1` (API 키 필요 · 앱 설정에서 발급) | 로드한 모델 alias (예: `unsloth/Qwen2.5-VL-7B-Instruct-GGUF`) |
 
 ```powershell
-python -m pip install -e ".[ocr]"
-python -m gensmbios_auto iMac19,1 --captcha-mode easyocr
+ollama pull qwen2.5vl
+python -m gensmbios_auto iMac19,1 --captcha-mode local-llm --llm-url http://localhost:11434/v1 --llm-model qwen2.5vl
+python -m gensmbios_auto iMac19,1 --captcha-mode local-llm --llm-url http://localhost:1234/v1 --llm-model <lmstudio-model-id>
 ```
 
-EasyOCR는 첫 검사 때 모델을 내려받을 수 있습니다. CPU 모드로 실행하며 관련 PyTorch
-양자화 및 `pin_memory` 경고가 콘솔에 반복되지 않도록 제한적으로 처리합니다.
+GUI에서는 `실행 설정 → CAPTCHA 해결`에서 `로컬 LLM`을 고르면 서버 프리셋(Ollama /
+LM Studio / Unsloth Studio / 직접 입력), Base URL, 모델, 선택적 API 키 입력란이
+활성화됩니다. 프리셋을 고르면 Base URL이 자동으로 채워지고, 실행 설정 패널은 창이
+작을 때 마우스 휠로 스크롤할 수 있습니다. API 키는 저장되지 않으며 `LOCAL_LLM_API_KEY` 환경 변수로 미리 채워집니다.
+서버 연결 실패, 모델 없음(404), 이미지 미지원(400)은 설정 오류로 보고 검사를 중단합니다.
+소형 비전 모델은 CAPTCHA를 거절하거나 오독할 수 있으며, 그 경우 수동 입력으로 넘어갑니다.
+
+완전 무인 실행을 원하면 GUI의 `인식 실패 시 수동 입력 대신 다음 시리얼로 넘김`을 켜거나
+CLI에 `--skip-on-captcha-failure`를 주세요. 자동 인식이 실패하면 사람에게 묻지 않고 다음
+CAPTCHA를 요청하고, 한 후보에서 CAPTCHA 6회를 모두 실패하면 그 후보를 버리고 바로 새
+후보를 만듭니다(같은 후보 재시도·종료 코드 4 없음). Apple 요청 제한(rate limit)과 서비스
+오류는 이 옵션과 무관하게 같은 후보로 백오프 재시도합니다.
+
+> 클라우드 LLM(OpenRouter 비전 모델, Codex CLI)은 검토 후 제외했습니다. 무료 비전
+> 모델은 대부분 이미지 입력을 지원하지 않거나 요청 제한이 낮고, Codex CLI는 CAPTCHA
+> 해독 요청을 정책상 거절합니다.
 
 Windows 래퍼도 같습니다.
 
@@ -76,7 +114,7 @@ python -m gensmbios_auto iMacPro1,1 --macserial C:\tools\macserial.exe
 
 - 탈락한 후보에서 새 후보로 이동: 5초
 - 동일 후보의 일시 오류 재검사: 5초 → 10초 → 20초
-- OCR/입력 오류 또는 CAPTCHA 불일치 후 다음 CAPTCHA: 3초
+- 인식/입력 오류 또는 CAPTCHA 불일치 후 다음 CAPTCHA: 3초
 
 `--candidate-delay`, `--retry-delay`, `--captcha-delay`로 각각 변경할 수 있습니다.
 

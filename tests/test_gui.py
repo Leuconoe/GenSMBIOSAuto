@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from gensmbios_auto.checker import OpenAICompatibleCaptchaSolver
 from gensmbios_auto.gui import (
     CaptchaBridge,
     GuiCancelled,
@@ -63,11 +64,153 @@ class GuiSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             GuiSettings.parse(model="iMac19,1", **{**common, "timeout": "0"})
 
+    def test_captcha_mode_accepts_label_or_key_and_builds_solver(self):
+        common = {
+            "model": "iMac19,1",
+            "policy": "safe-unused",
+            "max_candidates": "0",
+            "checker_retries": "3",
+            "candidate_delay": "5",
+            "retry_delay": "5",
+            "captcha_delay": "3",
+            "timeout": "10",
+        }
+        manual = GuiSettings.parse(**common)
+        self.assertEqual(manual.captcha_mode, "manual")
+        self.assertIsNone(manual.build_auto_solver())
+
+        llm = GuiSettings.parse(
+            **common,
+            captcha_mode="local-llm",
+            llm_url=" http://localhost:11434/v1/ ",
+            llm_model=" qwen2.5vl ",
+            llm_api_key=" k ",
+        )
+        solver = llm.build_auto_solver()
+        self.assertIsInstance(solver, OpenAICompatibleCaptchaSolver)
+        self.assertEqual(solver.endpoint, "http://localhost:11434/v1/chat/completions")
+        self.assertEqual((solver.model, solver.api_key), ("qwen2.5vl", "k"))
+
+        self.assertTrue(
+            GuiSettings.parse(
+                **common,
+                captcha_mode="local-llm",
+                llm_url="http://x/v1",
+                skip_on_captcha_failure=True,
+            ).skip_on_captcha_failure
+        )
+        # skipping is meaningless without an automatic solver
+        self.assertFalse(
+            GuiSettings.parse(**common, skip_on_captcha_failure=True).skip_on_captcha_failure
+        )
+        with self.assertRaises(ValueError):
+            GuiSettings.parse(**common, captcha_mode="local-llm", llm_url="")
+        with self.assertRaises(ValueError):
+            GuiSettings.parse(**common, captcha_mode="local-llm", llm_url="localhost:1234")
+        with self.assertRaises(ValueError):
+            GuiSettings.parse(
+                **common, captcha_mode="local-llm", llm_url="http://x/v1", llm_model=" "
+            )
+
+        with self.assertRaises(ValueError):
+            GuiSettings.parse(**common, captcha_mode="teleport")
+
+
+class FixedSolver:
+    def __init__(self, answer, confidence=0.9, error=None):
+        self.answer = answer
+        self.confidence = confidence
+        self.error = error
+        self.calls = 0
+
+    def solve(self, image):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.answer, self.confidence
+
 
 class CaptchaBridgeTests(unittest.TestCase):
     def test_returns_normalized_submitted_answer(self):
         bridge = CaptchaBridge(lambda image, submit: submit(" a-B12 "))
         self.assertEqual(bridge.solve(b"png"), ("AB12", 1.0))
+
+    def test_auto_solver_answer_skips_human_and_reports_it(self):
+        presented = []
+        shown = []
+        bridge = CaptchaBridge(
+            lambda image, submit: presented.append(image),
+            auto_solver=FixedSolver("ab12cd", 0.8),
+            on_auto=lambda image, answer: shown.append((image, answer)),
+        )
+        self.assertEqual(bridge.solve(b"png"), ("AB12CD", 0.8))
+        self.assertEqual(presented, [])
+        self.assertEqual(shown, [(b"png", "AB12CD")])
+
+    def test_low_confidence_or_bad_answer_falls_back_to_human(self):
+        reasons = []
+        bridge = CaptchaBridge(
+            lambda image, submit: submit("HUMAN1"),
+            auto_solver=FixedSolver("ab", 0.99),
+            on_fallback=reasons.append,
+        )
+        self.assertEqual(bridge.solve(b"png"), ("HUMAN1", 1.0))
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("신뢰", reasons[0])
+
+        bridge = CaptchaBridge(
+            lambda image, submit: submit("HUMAN2"),
+            auto_solver=FixedSolver("ABCDEF", 0.1),
+            min_confidence=0.5,
+        )
+        self.assertEqual(bridge.solve(b"png"), ("HUMAN2", 1.0))
+
+    def test_auto_solver_crash_falls_back_but_configuration_error_propagates(self):
+        reasons = []
+        bridge = CaptchaBridge(
+            lambda image, submit: submit("HUMAN3"),
+            auto_solver=FixedSolver("", error=RuntimeError("boom")),
+            on_fallback=reasons.append,
+        )
+        self.assertEqual(bridge.solve(b"png"), ("HUMAN3", 1.0))
+        self.assertIn("boom", reasons[0])
+
+        bridge = CaptchaBridge(
+            lambda image, submit: submit("HUMAN4"),
+            auto_solver=FixedSolver("", error=ConfigurationError("no key")),
+        )
+        with self.assertRaises(ConfigurationError):
+            bridge.solve(b"png")
+
+    def test_skip_mode_returns_empty_answer_instead_of_asking_human(self):
+        presented = []
+        reasons = []
+        bridge = CaptchaBridge(
+            lambda image, submit: presented.append(image),
+            auto_solver=FixedSolver("ab", 0.9),
+            on_fallback=reasons.append,
+            fallback_to_human=False,
+        )
+        self.assertEqual(bridge.solve(b"png"), ("", 0.0))
+        self.assertEqual(presented, [])
+        self.assertEqual(len(reasons), 1)
+        # a good auto answer still goes through
+        bridge.auto_solver = FixedSolver("ABCDEF", 0.9)
+        self.assertEqual(bridge.solve(b"png"), ("ABCDEF", 0.9))
+
+    def test_skip_mode_without_auto_solver_still_asks_human(self):
+        bridge = CaptchaBridge(
+            lambda image, submit: submit("HUMAN9"), fallback_to_human=False
+        )
+        self.assertEqual(bridge.solve(b"png"), ("HUMAN9", 1.0))
+
+    def test_cancelled_bridge_does_not_call_auto_solver(self):
+        solver = FixedSolver("ABCDEF")
+        bridge = CaptchaBridge(lambda image, submit: None, auto_solver=solver)
+        bridge.cancel()
+        with self.assertRaises(GuiCancelled):
+            bridge.solve(b"png")
+        self.assertEqual(solver.calls, 0)
 
     def test_cancel_releases_waiting_worker(self):
         presented = threading.Event()
