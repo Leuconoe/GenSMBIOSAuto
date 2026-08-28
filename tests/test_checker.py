@@ -190,7 +190,7 @@ class CheckerContractTests(unittest.TestCase):
         result = checker.check("SERIAL")
         self.assertEqual(result.status, SerialStatus.PURCHASE_DATE_UNVALIDATED)
         self.assertEqual(len(session.post_calls), 2)
-        self.assertEqual(sleeps, [3.0, 3.0])
+        self.assertEqual(sleeps, [5.0, 10.0])
 
     def test_missing_token_and_network_error_are_retryable(self):
         missing = AppleSerialChecker(
@@ -226,7 +226,7 @@ class CheckerContractTests(unittest.TestCase):
         result = checker.check("SERIAL")
         self.assertEqual(result.status, SerialStatus.CAPTCHA_REJECTED)
         self.assertTrue(result.retryable)
-        self.assertEqual(sleeps, [3.0])
+        self.assertEqual(sleeps, [5.0])
 
     def test_rejects_negative_captcha_delay(self):
         with self.assertRaises(ValueError):

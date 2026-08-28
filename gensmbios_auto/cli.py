@@ -93,19 +93,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--candidate-delay",
         type=non_negative_float,
-        default=5.0,
+        default=10.0,
         help="새 후보 사이 대기 초",
     )
     parser.add_argument(
         "--retry-delay",
         type=non_negative_float,
-        default=5.0,
+        default=10.0,
         help="검증 재시도 기본 대기 초",
     )
     parser.add_argument(
         "--captcha-delay",
         type=non_negative_float,
-        default=3.0,
+        default=5.0,
         help="CAPTCHA 재시도 사이 대기 초",
     )
     parser.add_argument(

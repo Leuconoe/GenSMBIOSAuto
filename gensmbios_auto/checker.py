@@ -425,7 +425,7 @@ class AppleSerialChecker:
         base_url: str = "https://checkcoverage.apple.com",
         timeout: float = 10.0,
         captcha_attempts: int = 6,
-        captcha_delay: float = 3.0,
+        captcha_delay: float = 5.0,
         min_solver_confidence: float = 0.25,
         locale: str = "en_US",
         sleep: Callable[[float], None] = time.sleep,
@@ -451,8 +451,9 @@ class AppleSerialChecker:
         self.sleep = sleep
 
     def _wait_for_next_captcha(self, attempt: int) -> None:
+        """Back off linearly between CAPTCHA fetches: delay, 2*delay, 3*delay…"""
         if attempt < self.captcha_attempts - 1 and self.captcha_delay:
-            self.sleep(self.captcha_delay)
+            self.sleep(min(60.0, self.captcha_delay * (attempt + 1)))
 
     def _request_error(self, exc: Exception) -> CheckResult:
         return CheckResult(

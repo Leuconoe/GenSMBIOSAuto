@@ -57,14 +57,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(workflow.call_args.kwargs["model"], "iMac19,1")
         checker_kwargs = checker_cls.call_args.kwargs
         self.assertIsInstance(checker_kwargs["solver"], ManualCaptchaSolver)
-        self.assertEqual(checker_kwargs["captcha_delay"], 3.0)
+        self.assertEqual(checker_kwargs["captcha_delay"], 5.0)
 
     def test_pacing_defaults_and_overrides(self):
         parser = build_parser()
         defaults = parser.parse_args(["iMac19,1"])
-        self.assertEqual(defaults.candidate_delay, 5.0)
-        self.assertEqual(defaults.retry_delay, 5.0)
-        self.assertEqual(defaults.captcha_delay, 3.0)
+        self.assertEqual(defaults.candidate_delay, 10.0)
+        self.assertEqual(defaults.retry_delay, 10.0)
+        self.assertEqual(defaults.captcha_delay, 5.0)
         self.assertEqual(defaults.captcha_mode, "manual")
         custom = parser.parse_args(
             [

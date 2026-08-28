@@ -42,8 +42,8 @@ def find_acceptable_serial(
     policy: AcceptancePolicy = AcceptancePolicy.SAFE_UNUSED,
     max_candidates: int = 0,
     checker_retries: int = 3,
-    candidate_delay: float = 5.0,
-    retry_delay: float = 5.0,
+    candidate_delay: float = 10.0,
+    retry_delay: float = 10.0,
     sleep: Callable[[float], None] = time.sleep,
     on_attempt: Callable[[AttemptEvent], None] | None = None,
     skip_on_captcha_failure: bool = False,
@@ -89,7 +89,7 @@ def find_acceptable_serial(
                         f"같은 후보 검증을 {check_attempt}회 시도했지만 복구되지 않았습니다: "
                         f"{result.message}"
                     )
-                sleep(min(60.0, retry_delay * (2 ** (check_attempt - 1))))
+                sleep(min(120.0, retry_delay * (2 ** (check_attempt - 1))))
                 continue
             break
         if max_candidates and candidate_attempt >= max_candidates:

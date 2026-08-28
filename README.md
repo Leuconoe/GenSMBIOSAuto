@@ -112,9 +112,13 @@ python -m gensmbios_auto iMacPro1,1 --macserial C:\tools\macserial.exe
 
 기본 요청 간격은 다음과 같습니다.
 
-- 탈락한 후보에서 새 후보로 이동: 5초
-- 동일 후보의 일시 오류 재검사: 5초 → 10초 → 20초
-- 인식/입력 오류 또는 CAPTCHA 불일치 후 다음 CAPTCHA: 3초
+- 탈락한 후보에서 새 후보로 이동: 10초
+- 동일 후보의 일시 오류(rate limit·서비스 오류) 재검사: 10초 → 20초 → 40초 (최대 120초)
+- 인식/입력 오류 또는 CAPTCHA 불일치 후 다음 CAPTCHA: 5초 → 10초 → 15초 … (시도마다 증가, 최대 60초)
+
+즉 한 후보에서 CAPTCHA 6회를 모두 실패하면 약 75초, 무인(skip) 모드에서 후보를 버리고
+다음 후보로 넘어가면 10초를 더 기다립니다. Apple의 요청 제한은 IP 기준이므로 간격을
+더 줄이면 `rate-limited`·`CAPTCHA_SESSION_BLOCKED` 응답이 늘어납니다.
 
 `--candidate-delay`, `--retry-delay`, `--captcha-delay`로 각각 변경할 수 있습니다.
 
