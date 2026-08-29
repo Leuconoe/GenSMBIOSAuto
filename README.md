@@ -142,6 +142,20 @@ python -m gensmbios_auto iMacPro1,1 --macserial C:\tools\macserial.exe
 
 `--candidate-delay`, `--retry-delay`, `--captcha-delay`로 각각 변경할 수 있습니다.
 
+### IP 차단 예방과 복구
+
+Apple은 짧은 시간에 요청이 몰리면 `checkcoverage.apple.com` 전체를 해당 IP에 대해
+**HTTP 403**으로 막습니다(다른 Apple 호스트는 정상, 몇 시간 뒤 해제). 이를 막기 위해
+checker는 항상 다음을 강제합니다.
+
+- Apple 요청 사이 최소 2초 간격 (세션 시작·CAPTCHA·제출·coverage 모두 포함)
+- **10분당 CAPTCHA 요청 8회** (`--captcha-budget`). 초과하면 로그에 `요청 간격 조절`을 남기고 대기
+
+그래도 `blocked`(403)나 `rate-limited`(429)가 오면 후보나 재시도 횟수를 소모하지 않고
+**5 → 10 → 20 → 30분** 대기 후 같은 후보를 다시 검사합니다. 수동 모드는 연속 3회 차단이면
+안내와 함께 중단하고, 무인 모드는 차단이 풀릴 때까지 계속 대기합니다. 차단 중에는 다른
+도구나 브라우저로도 같은 IP에서 CheckCoverage를 호출하지 마세요.
+
 ## 수락 정책
 
 | 정책 | 수락하는 Apple 응답 | 용도 |

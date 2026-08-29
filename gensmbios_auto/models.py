@@ -15,6 +15,7 @@ class SerialStatus(str, Enum):
     REGISTERED = "registered"
     CAPTCHA_REJECTED = "captcha-rejected"
     RATE_LIMITED = "rate-limited"
+    BLOCKED = "blocked"
     SERVICE_ERROR = "service-error"
     UNKNOWN = "unknown"
 

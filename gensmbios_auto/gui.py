@@ -741,7 +741,8 @@ class GenSmbiosAutoApp:
             (
                 "CAPTCHA",
                 self.captcha_delay_var,
-                "인식 실패·오답 뒤 새 CAPTCHA를 요청하기 전 대기. 시도마다 증가(최대 60초).",
+                "인식 실패·오답 뒤 새 CAPTCHA를 요청하기 전 대기. 시도마다 증가(최대 60초).\n"
+                "별도로 10분당 CAPTCHA 8회 예산과 요청 간 2초 간격이 항상 적용되어 IP 차단을 예방합니다.",
             ),
             (
                 "제출 전",
@@ -795,7 +796,8 @@ class GenSmbiosAutoApp:
             self.skip_on_failure_check,
             "꺼짐: 자동 인식이 실패하면 수동 입력으로 전환합니다.\n"
             "켜짐: 사람에게 묻지 않고 계속 진행합니다 — CAPTCHA 3회 실패 시 같은 시리얼 재검사, "
-            "재시도를 넘기면 180초 대기 후 다음 시리얼. 어떤 일시 오류에도 중단하지 않습니다.",
+            "재시도를 넘기면 180초 대기 후 다음 시리얼. 어떤 일시 오류에도 중단하지 않습니다.\n"
+            "Apple 차단(403)·요청 제한(429)이 감지되면 5→10→20→30분 대기 후 자동으로 재시도합니다.",
         )
         self.save_captchas_check = ttk.Checkbutton(
             solver_frame, text="CAPTCHA 이미지 저장", variable=self.save_captchas_var

@@ -108,6 +108,7 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parser.parse_args(["iMac19,1", "--captcha-attempts", "0"])
         self.assertIsNone(parser.parse_args(["iMac19,1"]).save_captchas)
+        self.assertEqual(parser.parse_args(["iMac19,1"]).captcha_budget, 8)
         self.assertEqual(parser.parse_args(["iMac19,1", "--save-captchas"]).save_captchas, "results/captcha")
         self.assertEqual(parser.parse_args(["iMac19,1", "--save-captchas", "C:/x"]).save_captchas, "C:/x")
         with self.assertRaises(SystemExit):

@@ -20,6 +20,11 @@ from .models import (
 
 UNATTENDED_COOLDOWN = 180.0
 MAX_RETRY_BACKOFF = 180.0
+# Apple blocks an IP (HTTP 403) or rate-limits it (429) after too many requests.
+# Wait long and escalate instead of burning candidates or retries.
+BLOCK_COOLDOWNS = (300.0, 600.0, 1200.0, 1800.0)
+MAX_BLOCKS_ATTENDED = 3
+BLOCK_STATES = frozenset({SerialStatus.BLOCKED, SerialStatus.RATE_LIMITED})
 
 
 class SerialGenerator(Protocol):
@@ -54,6 +59,11 @@ def find_acceptable_serial(
 ) -> WorkflowResult:
     """Generate candidates until ``policy`` accepts one.
 
+    A BLOCKED/RATE_LIMITED result never consumes a candidate or a retry: the
+    loop waits ``BLOCK_COOLDOWNS`` (escalating per consecutive block) and
+    re-checks the same serial. Attended runs give up after
+    ``MAX_BLOCKS_ATTENDED`` consecutive blocks; unattended runs wait forever.
+
     In ``unattended`` mode no retryable failure (CAPTCHA, rate limit, service
     error) aborts the run: the same serial is retried with a fresh session up
     to ``checker_retries`` more times, then the loop cools down for
@@ -65,6 +75,7 @@ def find_acceptable_serial(
     if checker_retries < 0:
         raise ValueError("checker_retries는 0 이상이어야 합니다.")
     candidate_attempt = 0
+    consecutive_blocks = 0
     while max_candidates == 0 or candidate_attempt < max_candidates:
         candidate_attempt += 1
         smbios = generator.generate(model)
@@ -84,6 +95,34 @@ def find_acceptable_serial(
                     "Apple 응답 형식을 판별할 수 없어 안전하게 중단했습니다. "
                     "checker 분류 규칙을 확인하세요."
                 )
+            if result.status in BLOCK_STATES:
+                consecutive_blocks += 1
+                if not unattended and consecutive_blocks > MAX_BLOCKS_ATTENDED:
+                    raise VerificationError(
+                        f"Apple이 요청을 {consecutive_blocks}회 연속 차단/제한했습니다: "
+                        f"{result.message} 몇 시간 뒤 다시 실행하거나 IP를 바꾸세요. "
+                        "무인 모드는 차단이 풀릴 때까지 자동으로 대기합니다."
+                    )
+                cooldown = BLOCK_COOLDOWNS[min(consecutive_blocks, len(BLOCK_COOLDOWNS)) - 1]
+                if on_attempt is not None:
+                    on_attempt(
+                        AttemptEvent(
+                            candidate_attempt,
+                            check_attempt,
+                            smbios,
+                            CheckResult(
+                                result.status,
+                                f"차단/제한 감지 {consecutive_blocks}회 · {cooldown / 60:.0f}분 대기 후 "
+                                f"같은 후보 재검사 ({result.message})",
+                                True,
+                                result.http_status,
+                            ),
+                        )
+                    )
+                sleep(cooldown)
+                check_attempt -= 1  # a block is not a failed check of this serial
+                continue
+            consecutive_blocks = 0
             if result.retryable:
                 if check_attempt > checker_retries:
                     if unattended:

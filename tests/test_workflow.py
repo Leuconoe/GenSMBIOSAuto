@@ -8,7 +8,11 @@ from gensmbios_auto.models import (
     SmbiosRecord,
     VerificationError,
 )
-from gensmbios_auto.workflow import UNATTENDED_COOLDOWN, find_acceptable_serial
+from gensmbios_auto.workflow import (
+    BLOCK_COOLDOWNS,
+    UNATTENDED_COOLDOWN,
+    find_acceptable_serial,
+)
 
 
 def record(serial):
@@ -123,6 +127,54 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("무인 모드", events[-2].result.message)
         self.assertIn("captcha fetch rejected", events[-2].result.message)
 
+    def test_block_waits_escalating_and_rechecks_same_serial(self):
+        blocked = CheckResult(SerialStatus.BLOCKED, "403", True, 403)
+        generator = QueueGenerator(record("SERIAL1"))
+        checker = QueueChecker(
+            blocked, blocked, CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe")
+        )
+        sleeps = []
+        events = []
+        result = find_acceptable_serial(
+            generator=generator,
+            checker=checker,
+            model="iMac19,1",
+            checker_retries=0,
+            sleep=sleeps.append,
+            on_attempt=events.append,
+        )
+        self.assertEqual(result.smbios.system_serial, "SERIAL1")
+        self.assertEqual(checker.serials, ["SERIAL1"] * 3)
+        self.assertEqual(sleeps, [BLOCK_COOLDOWNS[0], BLOCK_COOLDOWNS[1]])
+        # a block does not count as a failed check of the serial
+        self.assertEqual(result.check_attempts, 1)
+        self.assertIn("차단/제한 감지 2회", events[-2].result.message)
+
+    def test_attended_gives_up_after_repeated_blocks_with_guidance(self):
+        blocked = CheckResult(SerialStatus.RATE_LIMITED, "429", True, 429)
+        with self.assertRaises(VerificationError) as ctx:
+            find_acceptable_serial(
+                generator=QueueGenerator(record("SERIAL1")),
+                checker=QueueChecker(*([blocked] * 5)),
+                model="iMac19,1",
+                sleep=lambda _s: None,
+            )
+        self.assertIn("IP", str(ctx.exception))
+
+    def test_unattended_waits_through_many_blocks(self):
+        blocked = CheckResult(SerialStatus.BLOCKED, "403", True, 403)
+        sleeps = []
+        result = find_acceptable_serial(
+            generator=QueueGenerator(record("SERIAL1")),
+            checker=QueueChecker(*([blocked] * 6), CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe")),
+            model="iMac19,1",
+            sleep=sleeps.append,
+            unattended=True,
+        )
+        self.assertEqual(result.smbios.system_serial, "SERIAL1")
+        self.assertEqual(sleeps[-1], BLOCK_COOLDOWNS[-1])
+        self.assertEqual(len(sleeps), 6)
+
     def test_attended_mode_still_aborts_after_captcha_retries(self):
         captcha_fail = CheckResult(SerialStatus.CAPTCHA_REJECTED, "captcha", True)
         with self.assertRaises(VerificationError):
@@ -137,7 +189,7 @@ class WorkflowTests(unittest.TestCase):
     def test_unattended_does_not_affect_other_retryable_states(self):
         generator = QueueGenerator(record("SERIAL1"))
         checker = QueueChecker(
-            CheckResult(SerialStatus.RATE_LIMITED, "limit", True),
+            CheckResult(SerialStatus.SERVICE_ERROR, "limit", True),
             CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
         )
         result = find_acceptable_serial(
@@ -174,7 +226,7 @@ class WorkflowTests(unittest.TestCase):
     def test_transient_retries_same_candidate_with_backoff(self):
         generator = QueueGenerator(record("SERIAL1"))
         checker = QueueChecker(
-            CheckResult(SerialStatus.RATE_LIMITED, "wait", True),
+            CheckResult(SerialStatus.SERVICE_ERROR, "wait", True),
             CheckResult(SerialStatus.SERVICE_ERROR, "wait", True),
             CheckResult(SerialStatus.PURCHASE_DATE_UNVALIDATED, "safe"),
         )

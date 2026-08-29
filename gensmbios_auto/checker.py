@@ -47,6 +47,64 @@ class _CsrfTokenParser(HTMLParser):
             self.token = html.unescape(values.get("content") or "") or None
 
 
+MIN_REQUEST_INTERVAL = 2.0
+CAPTCHA_BUDGET = 8
+CAPTCHA_BUDGET_WINDOW = 600.0
+
+
+class RequestPacer:
+    """Keep Apple traffic under the rate that gets an IP blocked.
+
+    Two rules, both measured against a monotonic ``clock``:
+    * at least ``min_interval`` seconds between any two Apple requests;
+    * at most ``captcha_budget`` CAPTCHA fetches per ``window`` seconds.
+    ``wait_for_request``/``wait_for_captcha`` return the seconds the caller
+    must sleep before proceeding (0 when none) and record the request.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_interval: float = MIN_REQUEST_INTERVAL,
+        captcha_budget: int = CAPTCHA_BUDGET,
+        window: float = CAPTCHA_BUDGET_WINDOW,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if min_interval < 0 or window <= 0 or captcha_budget < 1:
+            raise ValueError("pacer 설정이 올바르지 않습니다.")
+        self.min_interval = min_interval
+        self.captcha_budget = captcha_budget
+        self.window = window
+        self.clock = clock
+        self._last_request: float | None = None
+        self._captcha_times: list[float] = []
+
+    def _now(self) -> float:
+        return self.clock()
+
+    def wait_for_request(self) -> float:
+        now = self._now()
+        wait = 0.0
+        if self._last_request is not None:
+            wait = max(0.0, self._last_request + self.min_interval - now)
+        self._last_request = now + wait
+        return wait
+
+    def wait_for_captcha(self) -> float:
+        now = self._now()
+        cutoff = now - self.window
+        self._captcha_times = [t for t in self._captcha_times if t > cutoff]
+        wait = 0.0
+        if len(self._captcha_times) >= self.captcha_budget:
+            wait = self._captcha_times[0] + self.window - now
+        if self._last_request is not None:
+            wait = max(wait, self._last_request + self.min_interval - now)
+        wait = max(0.0, wait)
+        self._captcha_times.append(now + wait)
+        self._last_request = now + wait
+        return wait
+
+
 class CaptchaSolver(Protocol):
     def solve(self, image: bytes) -> tuple[str, float]: ...
 
@@ -300,6 +358,13 @@ def classify_coverage_response(
             True,
             http_status,
         )
+    if http_status == 403:
+        return CheckResult(
+            SerialStatus.BLOCKED,
+            "Apple이 이 IP의 요청을 차단했습니다 (HTTP 403). 시간이 지나면 풀립니다.",
+            True,
+            http_status,
+        )
     if http_status >= 400 and http_status != 401:
         return CheckResult(
             SerialStatus.SERVICE_ERROR,
@@ -466,6 +531,7 @@ class AppleSerialChecker:
         sleep: Callable[[float], None] = time.sleep,
         log: Callable[[str], None] | None = None,
         capture_dir: Path | str | None = None,
+        pacer: RequestPacer | None = None,
     ) -> None:
         if captcha_delay < 0:
             raise ValueError("captcha_delay는 0 이상이어야 합니다.")
@@ -491,6 +557,12 @@ class AppleSerialChecker:
         self.sleep = sleep
         self.log = log
         self.capture_dir = Path(capture_dir) if capture_dir else None
+        self.pacer = pacer if pacer is not None else RequestPacer()
+
+    def _pace(self, wait: float, why: str) -> None:
+        if wait > 0:
+            self._emit(f"요청 간격 조절 · {why} · {wait:.0f}s 대기")
+            self.sleep(wait)
 
     def _capture(self, image: bytes, answer: str, verdict: str) -> None:
         """Save the CAPTCHA with the submitted answer and verdict for review."""
@@ -582,6 +654,13 @@ class AppleSerialChecker:
                         True,
                         status,
                     )
+                if status == 403:
+                    return None, CheckResult(
+                        SerialStatus.BLOCKED,
+                        "Apple이 이 IP의 CAPTCHA 요청을 차단했습니다 (HTTP 403).",
+                        True,
+                        status,
+                    )
                 return None, CheckResult(
                     SerialStatus.SERVICE_ERROR,
                     f"Apple CAPTCHA 요청이 거부되었습니다 (HTTP {status}).",
@@ -604,6 +683,7 @@ class AppleSerialChecker:
         return (image, captcha_type), None
 
     def _coverage_result(self, csrf_token: str) -> CheckResult:
+        self._pace(self.pacer.wait_for_request(), "coverage 조회")
         try:
             response = self.session.get(
                 f"{self.base_url}/coverage?locale={self.locale}",
@@ -618,6 +698,7 @@ class AppleSerialChecker:
         )
 
     def check(self, serial: str) -> CheckResult:
+        self._pace(self.pacer.wait_for_request(), "세션 시작")
         csrf_token, error = self._start_session()
         if error is not None:
             return error
@@ -628,6 +709,10 @@ class AppleSerialChecker:
                 True,
             )
         for attempt in range(self.captcha_attempts):
+            self._pace(
+                self.pacer.wait_for_captcha(),
+                f"CAPTCHA 예산 {self.pacer.captcha_budget}회/{self.pacer.window / 60:.0f}분",
+            )
             captcha, error = self._get_captcha(csrf_token)
             if error is not None:
                 self._emit(f"CAPTCHA 요청 실패 · {error.message}")
@@ -677,6 +762,7 @@ class AppleSerialChecker:
                 self._emit(
                     f"CAPTCHA 답 {answer!r} (신뢰도 {confidence:.2f}, {elapsed:.1f}s) 제출"
                 )
+            self._pace(self.pacer.wait_for_request(), "CAPTCHA 제출")
             try:
                 response = self.session.post(
                     f"{self.base_url}/api/v1/captchaValidate?locale={self.locale}",

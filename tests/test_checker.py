@@ -11,6 +11,7 @@ from gensmbios_auto.checker import (
     AppleSerialChecker,
     ManualCaptchaSolver,
     OpenAICompatibleCaptchaSolver,
+    RequestPacer,
     extract_captcha_answer,
     upscale_captcha,
     classify_coverage_response,
@@ -93,6 +94,16 @@ def validation_error(token, message="error", *, status=400):
     )
 
 
+def _zero_pacer_init(self_, **kw):
+    """Test helper: a RequestPacer that never waits."""
+    self_.min_interval = 0.0
+    self_.captcha_budget = 10_000
+    self_.window = 1.0
+    self_.clock = lambda: 0.0
+    self_._last_request = None
+    self_._captcha_times = []
+
+
 class ClassifierTests(unittest.TestCase):
     def test_known_terminal_states(self):
         cases = {
@@ -136,6 +147,14 @@ class ClassifierTests(unittest.TestCase):
 
 
 class CheckerContractTests(unittest.TestCase):
+    def setUp(self):
+        self._pacer_patch = patch(
+            "gensmbios_auto.checker.RequestPacer.__init__",
+            lambda self_, **kw: _zero_pacer_init(self_, **kw),
+        )
+        self._pacer_patch.start()
+        self.addCleanup(self._pacer_patch.stop)
+
     def test_complete_request_flow_and_payload(self):
         session = FakeSession(
             gets=[
@@ -305,7 +324,7 @@ class CheckerContractTests(unittest.TestCase):
             ),
             solver=QueueSolver(),
         ).check("SERIAL")
-        self.assertEqual(forbidden.status, SerialStatus.SERVICE_ERROR)
+        self.assertEqual(forbidden.status, SerialStatus.BLOCKED)
         self.assertTrue(forbidden.retryable)
 
     def test_solver_and_post_exceptions_are_retryable(self):
@@ -385,6 +404,78 @@ def completion(text, *, status=200):
     )
 
 
+class RequestPacerTests(unittest.TestCase):
+    def test_min_interval_between_requests(self):
+        now = [100.0]
+        pacer = RequestPacer(min_interval=2.0, captcha_budget=10, window=600, clock=lambda: now[0])
+        self.assertEqual(pacer.wait_for_request(), 0.0)
+        now[0] += 0.5
+        self.assertAlmostEqual(pacer.wait_for_request(), 1.5)
+        now[0] += 5.0
+        self.assertEqual(pacer.wait_for_request(), 0.0)
+
+    def test_captcha_budget_waits_until_window_frees(self):
+        now = [0.0]
+        pacer = RequestPacer(min_interval=0.0, captcha_budget=3, window=600, clock=lambda: now[0])
+        for _ in range(3):
+            self.assertEqual(pacer.wait_for_captcha(), 0.0)
+            now[0] += 10
+        # 4th fetch inside the window must wait until the first one expires
+        self.assertAlmostEqual(pacer.wait_for_captcha(), 600 - 30)
+        now[0] += 600
+        self.assertEqual(pacer.wait_for_captcha(), 0.0)
+
+    def test_rejects_bad_settings(self):
+        with self.assertRaises(ValueError):
+            RequestPacer(captcha_budget=0)
+
+    def test_checker_applies_pacer_and_logs(self):
+        now = [0.0]
+        sleeps = []
+        logs = []
+        pacer = RequestPacer(min_interval=2.0, captcha_budget=1, window=600, clock=lambda: now[0])
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+        session = FakeSession(
+            gets=[page_response(), captcha_response(), FakeResponse(b"Purchase Date not Validated")],
+            posts=[FakeResponse(payload={"data": {"validated": True}})],
+        )
+        AppleSerialChecker(
+            session=session,
+            solver=QueueSolver(("GOOD", 0.9)),
+            sleep=sleep,
+            min_solve_seconds=0,
+            pacer=pacer,
+            log=logs.append,
+        ).check("SERIAL")
+        # session start (no wait), captcha (2s spacing), submit (2s), coverage (2s)
+        self.assertEqual(sleeps, [2.0, 2.0, 2.0])
+        self.assertTrue(any("요청 간격 조절" in line for line in logs))
+
+
+class BlockedClassificationTests(unittest.TestCase):
+    def test_page_403_is_blocked(self):
+        result = AppleSerialChecker(
+            session=FakeSession([FakeResponse(b"<html>403</html>", status=403)], []),
+            solver=QueueSolver(),
+            pacer=RequestPacer(min_interval=0),
+        ).check("SERIAL")
+        self.assertEqual(result.status, SerialStatus.BLOCKED)
+        self.assertTrue(result.retryable)
+        self.assertEqual(result.http_status, 403)
+
+    def test_captcha_403_is_blocked(self):
+        result = AppleSerialChecker(
+            session=FakeSession([page_response(), FakeResponse(status=403, payload={})], []),
+            solver=QueueSolver(),
+            pacer=RequestPacer(min_interval=0),
+            sleep=lambda _s: None,
+        ).check("SERIAL")
+        self.assertEqual(result.status, SerialStatus.BLOCKED)
+
+
 class UpscaleCaptchaTests(unittest.TestCase):
     def _png(self, size):
         from PIL import Image
@@ -417,6 +508,14 @@ class UpscaleCaptchaTests(unittest.TestCase):
 
 
 class MinSolveTimeTests(unittest.TestCase):
+    def setUp(self):
+        self._pacer_patch = patch(
+            "gensmbios_auto.checker.RequestPacer.__init__",
+            lambda self_, **kw: _zero_pacer_init(self_, **kw),
+        )
+        self._pacer_patch.start()
+        self.addCleanup(self._pacer_patch.stop)
+
     def test_holds_fast_answers_until_min_solve_time(self):
         sleeps = []
         logs = []
@@ -457,6 +556,14 @@ class MinSolveTimeTests(unittest.TestCase):
 
 
 class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        self._pacer_patch = patch(
+            "gensmbios_auto.checker.RequestPacer.__init__",
+            lambda self_, **kw: _zero_pacer_init(self_, **kw),
+        )
+        self._pacer_patch.start()
+        self.addCleanup(self._pacer_patch.stop)
+
     def test_saves_image_with_answer_and_verdict(self):
         import tempfile
 

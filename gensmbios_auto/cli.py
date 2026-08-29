@@ -17,6 +17,7 @@ from .checker import (
     AppleSerialChecker,
     ManualCaptchaSolver,
     OpenAICompatibleCaptchaSolver,
+    RequestPacer,
 )
 from .generator import MacSerialGenerator
 from .models import (
@@ -149,6 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--captcha-budget",
+        type=positive_int,
+        default=8,
+        help="10분당 허용할 CAPTCHA 요청 수 (기본: 8). 초과 시 자동 대기 — IP 차단 예방",
+    )
+    parser.add_argument(
         "--captcha-attempts",
         type=positive_int,
         default=3,
@@ -256,6 +263,7 @@ def run(
             min_solver_confidence=args.solver_confidence,
             log=None if args.quiet else (lambda message: print(f"  · {message}", file=stderr)),
             capture_dir=args.save_captchas,
+            pacer=RequestPacer(captcha_budget=args.captcha_budget),
         )
 
         def report(event: AttemptEvent) -> None:
