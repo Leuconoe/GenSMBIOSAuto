@@ -288,6 +288,72 @@ class CaptchaBridge:
                 self._pending.event.set()
 
 
+POLICY_HELP = {
+    AcceptancePolicy.SAFE_UNUSED: (
+        "구매일 미확정(Purchase Date not Validated) 응답만 수락합니다.\n"
+        "Apple이 인식하지만 아직 등록되지 않은 번호입니다.\n"
+        "같은 시리얼의 실기기가 나중에 활성화되면 문제가 생길 수 있습니다."
+    ),
+    AcceptancePolicy.INVALID_ONLY: (
+        "Apple이 인식하지 않는(유효한 시리얼 입력 요청) 번호만 수락합니다.\n"
+        "Dortania 가이드 1순위 권장 · 후보를 가장 빨리 찾고 장기적으로 안전합니다."
+    ),
+    AcceptancePolicy.PURCHASE_DATE: "safe-unused와 같은 판정의 명시적 별칭입니다.",
+}
+TOOLTIP_DELAY_MS = 450
+
+
+class Tooltip:
+    """Hover tooltip for a Tk widget. ``text`` may be a str or a callable."""
+
+    def __init__(self, widget: tk.Widget, text: str | Callable[[], str]) -> None:
+        self.widget = widget
+        self.text = text
+        self._after: str | None = None
+        self._window: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event: object = None) -> None:
+        self._cancel()
+        self._after = self.widget.after(TOOLTIP_DELAY_MS, self._show)
+
+    def _cancel(self) -> None:
+        if self._after is not None:
+            self.widget.after_cancel(self._after)
+            self._after = None
+
+    def _show(self) -> None:
+        self._after = None
+        text = self.text() if callable(self.text) else self.text
+        if not text or self._window is not None:
+            return
+        x = self.widget.winfo_rootx() + 12
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        window = tk.Toplevel(self.widget)
+        window.wm_overrideredirect(True)
+        window.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            window,
+            text=text,
+            justify="left",
+            background=COLORS["log"],
+            foreground=COLORS["log_ink"],
+            padx=10,
+            pady=7,
+            font=(FONTS["body"], 9),
+            wraplength=340,
+        ).pack()
+        self._window = window
+
+    def _hide(self, _event: object = None) -> None:
+        self._cancel()
+        if self._window is not None:
+            self._window.destroy()
+            self._window = None
+
+
 def format_gui_result(result: WorkflowResult) -> str:
     return render_human(result)
 
@@ -500,9 +566,9 @@ class GenSmbiosAutoApp:
         )
         self.captcha_answer_var = tk.StringVar()
         self.captcha_answer_var.trace_add("write", self._normalize_captcha_entry)
-        self.status_var = tk.StringVar(value="대기 중 · safe-unused는 구매일 미확정만 수락")
+        self.status_var = tk.StringVar(value="대기 중")
         self.captcha_helper_var = tk.StringVar(
-            value="검사를 시작하면 CAPTCHA가 이 영역에 표시됩니다."
+            value="대기 중"
         )
 
     def _build_layout(self) -> None:
@@ -515,11 +581,6 @@ class GenSmbiosAutoApp:
         ttk.Label(header, text="GenSMBIOS Auto", style="Title.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        ttk.Label(
-            header,
-            text="생성, 사람 확인, 결과 복사를 한 작업대에서 처리합니다.",
-            style="Subtitle.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(5, 0))
         header_tools = ttk.Frame(header)
         header_tools.grid(row=0, column=1, rowspan=2, sticky="e")
         ttk.Label(
@@ -584,6 +645,7 @@ class GenSmbiosAutoApp:
             log_frame, text="로그 지우기", command=self._clear_log
         )
         self.clear_log_button.grid(row=0, column=1, sticky="e", pady=(0, 7))
+        Tooltip(self.clear_log_button, "화면의 진행 로그만 비웁니다. 저장된 결과 파일은 그대로입니다.")
         self.log_text = tk.Text(
             log_frame,
             height=4,
@@ -624,6 +686,7 @@ class GenSmbiosAutoApp:
         model_entry = ttk.Entry(parent, textvariable=self.model_var, width=27)
         model_entry.grid(row=1, column=0, sticky="ew")
         self._settings_widgets.append(model_entry)
+        Tooltip(model_entry, "macserial이 지원하는 SMBIOS 이름 (예: iMac19,1, iMacPro1,1, MacPro7,1)")
 
         ttk.Label(parent, text="수락 정책", style="Panel.TLabel").grid(
             row=2, column=0, sticky="w", pady=(10, 5)
@@ -637,14 +700,23 @@ class GenSmbiosAutoApp:
         )
         policy_combo.grid(row=3, column=0, sticky="ew")
         self._settings_widgets.append(policy_combo)
+        Tooltip(policy_combo, self._policy_help)
 
         limits = ttk.Frame(parent, style="Surface.TFrame")
         limits.grid(row=4, column=0, sticky="ew", pady=(10, 0))
         limits.columnconfigure((0, 1), weight=1)
-        for column, (label, variable) in enumerate(
+        for column, (label, variable, help_text) in enumerate(
             (
-                ("후보 상한", self.max_candidates_var),
-                ("검증 재시도", self.checker_retries_var),
+                (
+                    "후보 상한",
+                    self.max_candidates_var,
+                    "생성할 시리얼 후보의 최대 개수. 0이면 정책을 만족할 때까지 무제한.",
+                ),
+                (
+                    "검증 재시도",
+                    self.checker_retries_var,
+                    "같은 후보를 일시 오류(CAPTCHA 실패·rate limit·서비스 오류) 뒤에 다시 검사하는 횟수.",
+                ),
             )
         ):
             ttk.Label(limits, text=label, style="Panel.TLabel").grid(
@@ -653,23 +725,33 @@ class GenSmbiosAutoApp:
             entry = ttk.Entry(limits, textvariable=variable, width=9)
             entry.grid(row=1, column=column, sticky="ew", padx=(0, 8))
             self._settings_widgets.append(entry)
-        ttk.Label(
-            limits,
-            text="후보 상한 0은 무제한입니다.",
-            style="Muted.Panel.TLabel",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(5, 0))
+            Tooltip(entry, help_text)
 
         delays = ttk.LabelFrame(parent, text="대기 시간 (초)", padding=6)
         delays.grid(row=5, column=0, sticky="ew", pady=(12, 0))
         delays.columnconfigure((0, 1, 2, 3, 4), weight=1)
         delay_fields = (
-            ("새 후보", self.candidate_delay_var),
-            ("오류", self.retry_delay_var),
-            ("CAPTCHA", self.captcha_delay_var),
-            ("제출 전", self.min_solve_var),
-            ("HTTP", self.timeout_var),
+            ("새 후보", self.candidate_delay_var, "탈락한 후보에서 다음 후보로 넘어가기 전 대기."),
+            (
+                "오류",
+                self.retry_delay_var,
+                "같은 후보 재검사 전 대기. 시도마다 2배(최대 180초).\n"
+                "짧으면 Apple 요청 제한에 걸립니다.",
+            ),
+            (
+                "CAPTCHA",
+                self.captcha_delay_var,
+                "인식 실패·오답 뒤 새 CAPTCHA를 요청하기 전 대기. 시도마다 증가(최대 60초).",
+            ),
+            (
+                "제출 전",
+                self.min_solve_var,
+                "CAPTCHA 수신 후 답을 보내기까지 최소 시간.\n"
+                "Apple은 약 6초 이내 제출을 자동화로 보고 정답이어도 거부합니다. 8 미만 비권장.",
+            ),
+            ("HTTP", self.timeout_var, "Apple 요청 하나의 응답 대기 한도."),
         )
-        for column, (label, variable) in enumerate(delay_fields):
+        for column, (label, variable, help_text) in enumerate(delay_fields):
             ttk.Label(delays, text=label, style="Panel.TLabel").grid(
                 row=0, column=column, sticky="w", padx=(0, 5), pady=(0, 4)
             )
@@ -681,6 +763,7 @@ class GenSmbiosAutoApp:
                 padx=(0, 5),
             )
             self._settings_widgets.append(entry)
+            Tooltip(entry, help_text)
 
         solver_frame = ttk.LabelFrame(parent, text="CAPTCHA 해결", padding=6)
         solver_frame.grid(row=6, column=0, sticky="ew", pady=(12, 0))
@@ -697,36 +780,33 @@ class GenSmbiosAutoApp:
             "<<ComboboxSelected>>", lambda _event: self._sync_llm_fields()
         )
         self._settings_widgets.append(self.captcha_mode_combo)
+        Tooltip(
+            self.captcha_mode_combo,
+            "수동 입력: CAPTCHA를 작업대에 띄우고 사람이 답합니다.\n"
+            "로컬 LLM: Ollama·LM Studio·Unsloth Studio 등 OpenAI 호환 비전 모델이 읽습니다. "
+            "이미지는 PC 밖으로 나가지 않습니다.",
+        )
         self.skip_on_failure_check = ttk.Checkbutton(
-            solver_frame,
-            text="무인 모드 · 인식 실패 시 수동 입력 없이 자동 재시도",
-            variable=self.skip_on_failure_var,
+            solver_frame, text="무인 모드", variable=self.skip_on_failure_var
         )
         self.skip_on_failure_check.grid(row=1, column=0, sticky="w", pady=(6, 0))
         self._settings_widgets.append(self.skip_on_failure_check)
-        ttk.Label(
-            solver_frame,
-            text=(
-                "꺼져 있으면 자동 인식 실패 시 수동 입력으로 넘어갑니다. "
-                "켜면 어떤 일시 오류에도 멈추지 않고 같은 시리얼 재검사 → 180초 대기 → "
-                "다음 시리얼 순서로 계속 진행합니다."
-            ),
-            style="Muted.Panel.TLabel",
-            wraplength=210,
-        ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+        Tooltip(
+            self.skip_on_failure_check,
+            "꺼짐: 자동 인식이 실패하면 수동 입력으로 전환합니다.\n"
+            "켜짐: 사람에게 묻지 않고 계속 진행합니다 — CAPTCHA 3회 실패 시 같은 시리얼 재검사, "
+            "재시도를 넘기면 180초 대기 후 다음 시리얼. 어떤 일시 오류에도 중단하지 않습니다.",
+        )
         self.save_captchas_check = ttk.Checkbutton(
-            solver_frame,
-            text="CAPTCHA 이미지 저장 (results/captcha)",
-            variable=self.save_captchas_var,
+            solver_frame, text="CAPTCHA 이미지 저장", variable=self.save_captchas_var
         )
         self.save_captchas_check.grid(row=12, column=0, sticky="w", pady=(10, 0))
         self._settings_widgets.append(self.save_captchas_check)
-        ttk.Label(
-            solver_frame,
-            text="파일명에 제출한 답과 판정(pass/rejected/skipped)이 붙어 오독을 확인할 수 있습니다.",
-            style="Muted.Panel.TLabel",
-            wraplength=210,
-        ).grid(row=13, column=0, sticky="w", pady=(4, 0))
+        Tooltip(
+            self.save_captchas_check,
+            "results/captcha/<시각>_<제출한 답>_<pass|rejected|skipped>.png 로 저장합니다. "
+            "LLM 오독을 눈으로 확인할 때 켜세요.",
+        )
 
         ttk.Label(solver_frame, text="로컬 LLM 서버", style="Panel.TLabel").grid(
             row=3, column=0, sticky="w", pady=(10, 4)
@@ -743,12 +823,21 @@ class GenSmbiosAutoApp:
             "<<ComboboxSelected>>", lambda _event: self._apply_llm_preset()
         )
         self._settings_widgets.append(self.llm_preset_combo)
+        Tooltip(
+            self.llm_preset_combo,
+            "서버를 고르면 Base URL이 채워집니다.\n"
+            "Ollama :11434 · LM Studio :1234 · Unsloth Studio :8888(API 키 필요) · 직접 입력",
+        )
         ttk.Label(solver_frame, text="Base URL", style="Panel.TLabel").grid(
             row=5, column=0, sticky="w", pady=(8, 4)
         )
         self.llm_url_entry = ttk.Entry(solver_frame, textvariable=self.llm_url_var, width=27)
         self.llm_url_entry.grid(row=6, column=0, sticky="ew")
         self._settings_widgets.append(self.llm_url_entry)
+        Tooltip(
+            self.llm_url_entry,
+            "OpenAI 호환 API 루트(…/v1). 이 뒤에 /chat/completions 를 붙여 호출합니다.",
+        )
         ttk.Label(solver_frame, text="비전 모델", style="Panel.TLabel").grid(
             row=7, column=0, sticky="w", pady=(8, 4)
         )
@@ -757,6 +846,11 @@ class GenSmbiosAutoApp:
         )
         self.llm_model_entry.grid(row=8, column=0, sticky="ew")
         self._settings_widgets.append(self.llm_model_entry)
+        Tooltip(
+            self.llm_model_entry,
+            "서버에 로드된 비전 모델 ID. 이미지 입력을 지원해야 합니다.\n"
+            "Ollama: qwen2.5vl:7b · Unsloth/LM Studio: /v1/models 에 표시되는 이름",
+        )
         ttk.Label(solver_frame, text="API 키 (선택)", style="Panel.TLabel").grid(
             row=9, column=0, sticky="w", pady=(8, 4)
         )
@@ -765,16 +859,18 @@ class GenSmbiosAutoApp:
         )
         self.llm_api_key_entry.grid(row=10, column=0, sticky="ew")
         self._settings_widgets.append(self.llm_api_key_entry)
-        ttk.Label(
-            solver_frame,
-            text=(
-                "OpenAI 호환 /chat/completions 엔드포인트를 사용합니다. "
-                "주소가 앱에 표시된 서버 주소와 다르면 Base URL을 고쳐 주세요."
-            ),
-            style="Muted.Panel.TLabel",
-            wraplength=210,
-        ).grid(row=11, column=0, sticky="w", pady=(5, 0))
+        Tooltip(
+            self.llm_api_key_entry,
+            "서버가 인증을 요구할 때만 입력. 저장되지 않으며 LOCAL_LLM_API_KEY 환경 변수로 미리 채워집니다.",
+        )
         self._sync_llm_fields()
+
+    def _policy_help(self) -> str:
+        try:
+            policy = AcceptancePolicy(self.policy_var.get())
+        except ValueError:
+            return ""
+        return POLICY_HELP.get(policy, "")
 
     def _apply_llm_preset(self) -> None:
         key = LLM_PRESET_BY_LABEL.get(self.llm_preset_var.get(), "custom")
@@ -835,6 +931,10 @@ class GenSmbiosAutoApp:
             command=self._submit_captcha,
         )
         self.captcha_button.grid(row=0, column=1)
+        Tooltip(
+            self.captcha_entry,
+            "영문·숫자만 입력됩니다(대소문자 무관). Enter로 제출.",
+        )
         ttk.Label(
             answer_row,
             textvariable=self.captcha_helper_var,
@@ -851,6 +951,7 @@ class GenSmbiosAutoApp:
             result_head, text="전체 결과 복사", command=self._copy_result
         )
         self.copy_button.grid(row=0, column=1, sticky="e")
+        Tooltip(self.copy_button, "선택된 SMBIOS 전체를 클립보드로 복사합니다. results/ 폴더에도 자동 저장됩니다.")
         self.result_text = tk.Text(
             parent,
             height=10,
@@ -1050,9 +1151,7 @@ class GenSmbiosAutoApp:
         if reason:
             self.captcha_helper_var.set(f"{reason} · 직접 입력하세요.")
         else:
-            self.captcha_helper_var.set(
-                "영문·숫자만 입력됩니다. 영문은 자동으로 대문자로 바뀝니다."
-            )
+            self.captcha_helper_var.set("답을 입력하고 Enter")
         self._set_status("사람 확인 필요 · CAPTCHA 답을 입력하세요.")
         self.root.lift()
         self.captcha_entry.focus_set()
@@ -1164,9 +1263,7 @@ class GenSmbiosAutoApp:
             self.captcha_entry.configure(state="disabled")
             self.captcha_answer_var.set("")
             self.captcha_button.configure(state="disabled")
-            self.captcha_helper_var.set(
-                "검사를 시작하면 CAPTCHA가 이 영역에 표시됩니다."
-            )
+            self.captcha_helper_var.set("대기 중")
 
     def _clear_result(self) -> None:
         self._result_text = ""
